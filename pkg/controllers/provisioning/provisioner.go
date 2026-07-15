@@ -221,8 +221,38 @@ func (p *Provisioner) NewScheduler(
 	ctx context.Context,
 	pods []*corev1.Pod,
 	stateNodes []*state.StateNode,
+	schedCtx *scheduler.SchedulerContext,
 	opts ...scheduler.Options,
 ) (*scheduler.Scheduler, error) {
+	if schedCtx == nil {
+		resolved, err := p.ResolveSchedulerContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		schedCtx = resolved
+	}
+
+	// inject topology constraints
+	pods, err := p.injectVolumeTopologyRequirements(ctx, pods)
+	if err != nil {
+		return nil, fmt.Errorf("injecting volume topology requirements, %w", err)
+	}
+
+	// Calculate cluster topology, if a context error occurs, it is wrapped and returned
+	topology, err := scheduler.NewTopology(ctx, p.kubeClient, p.cluster, stateNodes, schedCtx.DomainGroups, pods, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("tracking topology counts, %w", err)
+	}
+	daemonSetPods, err := p.getDaemonSetPods(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("getting daemon pods, %w", err)
+	}
+	return scheduler.NewScheduler(ctx, p.kubeClient, schedCtx.NodePools, p.cluster, stateNodes, topology, schedCtx.InstanceTypes, daemonSetPods, p.recorder, p.clock, opts...), nil
+}
+
+// ResolveSchedulerContext fetches NodePools, instance types, and builds domain groups.
+// The result can be reused across multiple NewScheduler calls within a single evaluation loop.
+func (p *Provisioner) ResolveSchedulerContext(ctx context.Context) (*scheduler.SchedulerContext, error) {
 	nodePools, err := nodepoolutils.ListManaged(ctx, p.kubeClient, p.cloudProvider)
 	if err != nil {
 		return nil, fmt.Errorf("listing nodepools, %w", err)
@@ -260,22 +290,11 @@ func (p *Provisioner) NewScheduler(
 		instanceTypes[np.Name] = its
 	}
 
-	// inject topology constraints
-	pods, err = p.injectVolumeTopologyRequirements(ctx, pods)
-	if err != nil {
-		return nil, fmt.Errorf("injecting volume topology requirements, %w", err)
-	}
-
-	// Calculate cluster topology, if a context error occurs, it is wrapped and returned
-	topology, err := scheduler.NewTopology(ctx, p.kubeClient, p.cluster, stateNodes, nodePools, instanceTypes, pods, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("tracking topology counts, %w", err)
-	}
-	daemonSetPods, err := p.getDaemonSetPods(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("getting daemon pods, %w", err)
-	}
-	return scheduler.NewScheduler(ctx, p.kubeClient, nodePools, p.cluster, stateNodes, topology, instanceTypes, daemonSetPods, p.recorder, p.clock, opts...), nil
+	return &scheduler.SchedulerContext{
+		NodePools:     nodePools,
+		InstanceTypes: instanceTypes,
+		DomainGroups:  scheduler.BuildDomainGroups(nodePools, instanceTypes),
+	}, nil
 }
 
 func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
@@ -327,6 +346,7 @@ func (p *Provisioner) Schedule(ctx context.Context) (scheduler.Results, error) {
 		ctx,
 		pods,
 		nodes.Active(),
+		nil, // schedCtx computed fresh
 		opts...,
 	)
 	if err != nil {

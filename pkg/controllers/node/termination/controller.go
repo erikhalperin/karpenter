@@ -138,7 +138,7 @@ func (c *Controller) finalize(ctx context.Context, node *corev1.Node) (reconcile
 	var result reconcile.Result
 	for _, f := range []terminationFunc{
 		c.awaitDrain,
-		c.awaitVolumeDetachment,
+		//c.awaitVolumeDetachment,
 		c.awaitInstanceTermination,
 	} {
 		result, terminationErr = f(ctx, nodeClaim, node, nodeTerminationTime)

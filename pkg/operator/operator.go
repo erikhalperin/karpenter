@@ -149,6 +149,9 @@ func NewOperator() (context.Context, *Operator) {
 		LeaderElectionResourceLock:    resourcelock.LeasesResourceLock,
 		LeaderElectionReleaseOnCancel: true,
 		LeaderElectionConfig:          leaderConfig,
+		LeaseDuration:                 &options.FromContext(ctx).LeaseDuration,
+		RenewDeadline:                 &options.FromContext(ctx).RenewDeadline,
+		RetryPeriod:                   &options.FromContext(ctx).RetryPeriod,
 		Metrics: server.Options{
 			BindAddress: fmt.Sprintf(":%d", options.FromContext(ctx).MetricsPort),
 		},

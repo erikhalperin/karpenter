@@ -70,8 +70,7 @@ func NewTopology(
 	kubeClient client.Client,
 	cluster *state.Cluster,
 	stateNodes []*state.StateNode,
-	nodePools []*v1.NodePool,
-	instanceTypes map[string][]*cloudprovider.InstanceType,
+	domainGroups map[string]TopologyDomainGroup,
 	pods []*corev1.Pod,
 	opts ...Options,
 ) (*Topology, error) {
@@ -80,7 +79,7 @@ func NewTopology(
 		preferencePolicy:      option.Resolve(opts...).preferencePolicy,
 		cluster:               cluster,
 		stateNodes:            stateNodes,
-		domainGroups:          buildDomainGroups(nodePools, instanceTypes),
+		domainGroups:          domainGroups,
 		topologyGroups:        map[uint64]*TopologyGroup{},
 		inverseTopologyGroups: map[uint64]*TopologyGroup{},
 		excludedPods:          sets.New[string](),
@@ -102,7 +101,7 @@ func NewTopology(
 	return t, nil
 }
 
-func buildDomainGroups(nodePools []*v1.NodePool, instanceTypes map[string][]*cloudprovider.InstanceType) map[string]TopologyDomainGroup {
+func BuildDomainGroups(nodePools []*v1.NodePool, instanceTypes map[string][]*cloudprovider.InstanceType) map[string]TopologyDomainGroup {
 	nodePoolIndex := lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, *v1.NodePool) {
 		return np.Name, np
 	})

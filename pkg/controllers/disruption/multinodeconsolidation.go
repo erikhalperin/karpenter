@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"time"
 
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -29,10 +28,10 @@ import (
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 	scheduler "sigs.k8s.io/karpenter/pkg/scheduling"
 )
 
-const MultiNodeConsolidationTimeoutDuration = 1 * time.Minute
 const MultiNodeConsolidationType = "multi"
 
 type MultiNodeConsolidation struct {
@@ -122,16 +121,21 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		max = len(candidates) - 1
 	}
 
+	schedCtx, err := m.provisioner.ResolveSchedulerContext(ctx)
+	if err != nil {
+		return Command{}, fmt.Errorf("resolving scheduler context, %w", err)
+	}
+
 	lastSavedCommand := Command{}
 	// Set a timeout
-	timeoutCtx, cancel := context.WithTimeout(ctx, MultiNodeConsolidationTimeoutDuration)
+	timeoutCtx, cancel := context.WithTimeout(ctx, options.FromContext(ctx).MultiNodeConsolidationTimeout)
 	defer cancel()
 	for min <= max {
 		mid := (min + max) / 2
 		candidatesToConsolidate := candidates[0 : mid+1]
 
 		// Pass the timeout context to ensure sub-operations can be canceled
-		cmd, err := m.computeConsolidation(timeoutCtx, candidatesToConsolidate...)
+		cmd, err := m.computeConsolidation(timeoutCtx, schedCtx, candidatesToConsolidate...)
 		// context deadline exceeded will return to the top of the loop and either return nothing or the last saved command
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {

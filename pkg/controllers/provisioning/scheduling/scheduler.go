@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,6 +50,14 @@ import (
 	"sigs.k8s.io/karpenter/pkg/utils/pod"
 	"sigs.k8s.io/karpenter/pkg/utils/resources"
 )
+
+// SchedulerContext captures pre-computed data that can be shared across multiple scheduling
+// simulations within a single evaluation loop, avoiding redundant computation.
+type SchedulerContext struct {
+	NodePools     []*v1.NodePool
+	InstanceTypes map[string][]*cloudprovider.InstanceType
+	DomainGroups  map[string]TopologyDomainGroup
+}
 
 type ReservedOfferingMode int
 
@@ -167,7 +176,7 @@ func NewScheduler(
 		recorder:            recorder,
 		preferences:         &Preferences{ToleratePreferNoSchedule: toleratePreferNoSchedule},
 		remainingResources: lo.SliceToMap(nodePools, func(np *v1.NodePool) (string, corev1.ResourceList) {
-			return np.Name, corev1.ResourceList(np.Spec.Limits)
+			return np.Name, corev1.ResourceList(np.Spec.Limits.DeepCopy())
 		}),
 		clock:                   clock,
 		reservationManager:      NewReservationManager(instanceTypes),
@@ -548,6 +557,7 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod) erro
 	var offeringsToReserve []*cloudprovider.Offering
 
 	errs := make([]error, len(s.nodeClaimTemplates))
+	intolerableTaintFallbackErrs := make([]error, len(s.nodeClaimTemplates))
 	parallelizeUntil(s.numConcurrentReconciles, len(s.nodeClaimTemplates), func(i int) bool {
 		its := s.nodeClaimTemplates[i].InstanceTypeOptions
 		// if limits have been applied to the nodepool, ensure we filter instance types to avoid violating those limits
@@ -569,7 +579,11 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod) erro
 		nodeClaim := NewNodeClaim(s.nodeClaimTemplates[i], s.topology, s.daemonOverhead[s.nodeClaimTemplates[i]], s.daemonHostPortUsage[s.nodeClaimTemplates[i]], its, s.reservationManager, s.reservedOfferingMode)
 		r, its, ofs, err := nodeClaim.CanAdd(ctx, pod, s.cachedPodData[pod.UID], s.minValuesPolicy == karpopts.MinValuesPolicyBestEffort)
 		if err != nil {
-			errs[i] = err
+			if strings.Contains(err.Error(), "did not tolerate taint") {
+				intolerableTaintFallbackErrs[i] = err
+			} else {
+				errs[i] = err
+			}
 
 			// If the pod is compatible with a NodePool with reserved offerings available, we shouldn't fall back to a NodePool
 			// with a lower weight. We could consider allowing "fallback" to NodePools with equal weight if they also have
@@ -625,7 +639,11 @@ func (s *Scheduler) addToNewNodeClaim(ctx context.Context, pod *corev1.Pod) erro
 		s.remainingResources[newNodeClaim.NodePoolName] = subtractMax(s.remainingResources[newNodeClaim.NodePoolName], newNodeClaim.InstanceTypeOptions)
 		return nil
 	}
-	return multierr.Combine(errs...)
+	combinedErrs := multierr.Combine(errs...)
+	if combinedErrs != nil {
+		return combinedErrs
+	}
+	return multierr.Combine(intolerableTaintFallbackErrs...)
 }
 
 func (s *Scheduler) calculateExistingNodeClaims(stateNodes []*state.StateNode, daemonSetPods []*corev1.Pod) {

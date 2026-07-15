@@ -21,16 +21,14 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	"sigs.k8s.io/karpenter/pkg/operator/options"
 )
-
-var SingleNodeConsolidationTimeoutDuration = 3 * time.Minute
 
 const SingleNodeConsolidationType = "single"
 
@@ -58,10 +56,15 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 	candidates = s.SortCandidates(ctx, candidates)
 
 	// Set a timeout
-	timeout := s.clock.Now().Add(SingleNodeConsolidationTimeoutDuration)
+	timeout := s.clock.Now().Add(options.FromContext(ctx).SingleNodeConsolidationTimeout)
 	constrainedByBudgets := false
 
 	unseenNodePools := sets.New(lo.Map(candidates, func(c *Candidate, _ int) string { return c.NodePool.Name })...)
+
+	schedCtx, err := s.provisioner.ResolveSchedulerContext(ctx)
+	if err != nil {
+		return Command{}, fmt.Errorf("resolving scheduler context, %w", err)
+	}
 
 	for i, candidate := range candidates {
 		if s.clock.Now().After(timeout) {
@@ -90,7 +93,7 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 		}
 
 		// compute a possible consolidation option
-		cmd, err := s.computeConsolidation(ctx, candidate)
+		cmd, err := s.computeConsolidation(ctx, schedCtx, candidate)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "failed computing consolidation")
 			continue

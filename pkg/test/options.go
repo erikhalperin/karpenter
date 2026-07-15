@@ -44,9 +44,11 @@ type OptionsFields struct {
 	LogErrorOutputPaths     *string
 	PreferencePolicy        *options.PreferencePolicy
 	MinValuesPolicy         *options.MinValuesPolicy
-	BatchMaxDuration        *time.Duration
-	BatchIdleDuration       *time.Duration
-	FeatureGates            FeatureGates
+	BatchMaxDuration                    *time.Duration
+	BatchIdleDuration                   *time.Duration
+	SingleNodeConsolidationTimeout      *time.Duration
+	MultiNodeConsolidationTimeout       *time.Duration
+	FeatureGates                        FeatureGates
 }
 
 type FeatureGates struct {
@@ -76,9 +78,11 @@ func Options(overrides ...OptionsFields) *options.Options {
 		LogLevel:              lo.FromPtrOr(opts.LogLevel, ""),
 		LogOutputPaths:        lo.FromPtrOr(opts.LogOutputPaths, "stdout"),
 		LogErrorOutputPaths:   lo.FromPtrOr(opts.LogErrorOutputPaths, "stderr"),
-		BatchMaxDuration:      lo.FromPtrOr(opts.BatchMaxDuration, 10*time.Second),
-		BatchIdleDuration:     lo.FromPtrOr(opts.BatchIdleDuration, time.Second),
-		PreferencePolicy:      lo.FromPtrOr(opts.PreferencePolicy, options.PreferencePolicyRespect),
+		BatchMaxDuration:                    lo.FromPtrOr(opts.BatchMaxDuration, 10*time.Second),
+		BatchIdleDuration:                   lo.FromPtrOr(opts.BatchIdleDuration, time.Second),
+		SingleNodeConsolidationTimeout:      lo.FromPtrOr(opts.SingleNodeConsolidationTimeout, 3*time.Minute),
+		MultiNodeConsolidationTimeout:       lo.FromPtrOr(opts.MultiNodeConsolidationTimeout, time.Minute),
+		PreferencePolicy:                    lo.FromPtrOr(opts.PreferencePolicy, options.PreferencePolicyRespect),
 		MinValuesPolicy:       lo.FromPtrOr(opts.MinValuesPolicy, options.MinValuesPolicyStrict),
 		FeatureGates: options.FeatureGates{
 			NodeRepair:              lo.FromPtrOr(opts.FeatureGates.NodeRepair, false),
