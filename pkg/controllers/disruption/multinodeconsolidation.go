@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -79,11 +80,21 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 		disruptionBudgetMapping[candidate.NodePool.Name]--
 	}
 
+	if options.FromContext(ctx).MultiNodeConsolidationShardingEnabled {
+		cmd, err := m.shardedConsolidation(ctx, disruptableCandidates)
+		if err != nil {
+			return Command{}, err
+		}
+		if cmd.Decision() == NoOpDecision && !constrainedByBudgets {
+			m.markConsolidated()
+		}
+		return cmd, nil
+	}
+
 	// Only consider a maximum batch of 100 NodeClaims to save on computation.
 	// This could be further configurable in the future.
 	maxParallel := lo.Clamp(len(disruptableCandidates), 0, 100)
-
-	cmd, err := m.firstNConsolidationOption(ctx, disruptableCandidates, maxParallel)
+	cmd, err := m.firstNConsolidationOption(ctx, disruptableCandidates, maxParallel, "")
 	if err != nil {
 		return Command{}, err
 	}
@@ -111,7 +122,7 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 // firstNConsolidationOption looks at the first N NodeClaims to determine if they can all be consolidated at once.  The
 // NodeClaims are sorted by increasing disruption order which correlates to likelihood of being able to consolidate the node
 // nolint:gocyclo
-func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int) (Command, error) {
+func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int, targetZone string) (Command, error) {
 	// we always operate on at least two NodeClaims at once, for single NodeClaims standard consolidation will find all solutions
 	if len(candidates) < 2 {
 		return Command{}, nil
@@ -135,7 +146,7 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		candidatesToConsolidate := candidates[0 : mid+1]
 
 		// Pass the timeout context to ensure sub-operations can be canceled
-		cmd, err := m.computeConsolidation(timeoutCtx, schedCtx, candidatesToConsolidate...)
+		cmd, err := m.computeConsolidation(timeoutCtx, schedCtx, targetZone, candidatesToConsolidate...)
 		// context deadline exceeded will return to the top of the loop and either return nothing or the last saved command
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -169,6 +180,113 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		}
 	}
 	return lastSavedCommand, nil
+}
+
+func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candidates []*Candidate) (Command, error) {
+	azGroups := map[string][]*Candidate{}
+	for _, candidate := range candidates {
+		azGroups[candidate.zone] = append(azGroups[candidate.zone], candidate)
+	}
+	azCounts := make(map[string]int, len(azGroups))
+	for zone, azCandidates := range azGroups {
+		azCounts[zone] = len(azCandidates)
+	}
+	log.FromContext(ctx).Info(fmt.Sprintf("starting AZ-sharded multi-node consolidation across %d zones", len(azGroups)), "az-candidates", azCounts)
+
+	// Phase 1: Compute per-AZ consolidation in parallel
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var azCommands []Command
+	errs := make(chan error, len(azGroups))
+	for zone, azCandidates := range azGroups {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			maxParallel := lo.Clamp(len(azCandidates), 0, 100)
+			cmd, err := m.firstNConsolidationOption(ctx, azCandidates, maxParallel, zone)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if cmd.Decision() == NoOpDecision {
+				return
+			}
+			mu.Lock()
+			azCommands = append(azCommands, cmd)
+			mu.Unlock()
+			log.FromContext(ctx).Info(fmt.Sprintf("AZ shard %s computed", zone), "candidates-to-disrupt", len(cmd.Candidates))
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	var phase1Errs []error
+	for err := range errs {
+		phase1Errs = append(phase1Errs, err)
+	}
+	if err := errors.Join(phase1Errs...); err != nil {
+		return Command{}, err
+	}
+
+	if len(azCommands) == 0 {
+		log.FromContext(ctx).Info("AZ-sharded consolidation found no candidates to disrupt")
+		return Command{}, nil
+	}
+
+	// Phase 2: Validate each AZ command in parallel
+	var wg2 sync.WaitGroup
+	var mu2 sync.Mutex
+	var validatedCommands []Command
+	errs2 := make(chan error, len(azCommands))
+	for _, azCmd := range azCommands {
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			validated, err := m.Validate(ctx, azCmd, consolidationTTL)
+			if err != nil {
+				if IsValidationError(err) {
+					log.FromContext(ctx).Info(fmt.Sprintf("AZ shard %s failed validation", azCmd.TargetZone))
+					return
+				}
+				errs2 <- err
+				return
+			}
+			mu2.Lock()
+			validatedCommands = append(validatedCommands, validated)
+			mu2.Unlock()
+		}()
+	}
+	wg2.Wait()
+	close(errs2)
+	var phase2Errs []error
+	for err := range errs2 {
+		phase2Errs = append(phase2Errs, err)
+	}
+	if err := errors.Join(phase2Errs...); err != nil {
+		return Command{}, err
+	}
+
+	if len(validatedCommands) == 0 {
+		log.FromContext(ctx).Info("AZ-sharded consolidation: all shards failed validation")
+		return Command{}, nil
+	}
+
+	// Phase 3: Combine validated commands
+	combined := Command{Method: m}
+	validatedZones := make([]string, 0, len(validatedCommands))
+	for _, cmd := range validatedCommands {
+		combined.Candidates = append(combined.Candidates, cmd.Candidates...)
+		combined.Replacements = append(combined.Replacements, cmd.Replacements...)
+		combined.Results.NewNodeClaims = append(combined.Results.NewNodeClaims, cmd.Results.NewNodeClaims...)
+		combined.Results.ExistingNodes = append(combined.Results.ExistingNodes, cmd.Results.ExistingNodes...)
+		validatedZones = append(validatedZones, cmd.TargetZone)
+	}
+
+	log.FromContext(ctx).Info(fmt.Sprintf("AZ-sharded consolidation combined %d zones", len(validatedCommands)),
+		"zones", validatedZones,
+		"candidates-to-disrupt", len(combined.Candidates),
+		"replacements", len(combined.Replacements))
+
+	return combined, nil
 }
 
 // filterOutSameType filters out instance types that are more expensive than the cheapest instance type that is being

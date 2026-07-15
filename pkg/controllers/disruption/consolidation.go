@@ -130,9 +130,9 @@ func (c *consolidation) sortCandidates(candidates []*Candidate) []*Candidate {
 // computeConsolidation computes a consolidation action to take
 //
 // nolint:gocyclo
-func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *pscheduling.SchedulerContext, candidates ...*Candidate) (Command, error) {
+func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *pscheduling.SchedulerContext, targetZone string, candidates ...*Candidate) (Command, error) {
 	// Run scheduling simulation to compute consolidation option
-	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, schedCtx, candidates...)
+	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, schedCtx, targetZone, candidates...)
 	if err != nil {
 		// if a candidate node is now deleting, just retry
 		if errors.Is(err, errCandidateDeleting) {
@@ -155,6 +155,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 		return Command{
 			Candidates: candidates,
 			Results:    results,
+			TargetZone: targetZone,
 		}, nil
 	}
 
@@ -186,7 +187,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 
 	if allExistingAreSpot &&
 		results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot) {
-		return c.computeSpotToSpotConsolidation(ctx, candidates, results, candidatePrice)
+		return c.computeSpotToSpotConsolidation(ctx, targetZone, candidates, results, candidatePrice)
 	}
 
 	// filterByPrice returns the instanceTypes that are lower priced than the current candidate and any error that indicates the input couldn't be filtered.
@@ -222,6 +223,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 		Candidates:   candidates,
 		Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
 		Results:      results,
+		TargetZone:   targetZone,
 	}, nil
 }
 
@@ -230,7 +232,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 //  2. For single-node consolidation:
 //     a. There are at least 15 cheapest instance type replacement options to consolidate.
 //     b. The current candidate is NOT part of the first 15 cheapest instance types inorder to avoid repeated consolidation.
-func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
+func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, targetZone string, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
 
 	// Spot consolidation is turned off.
 	if !options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation {
@@ -268,6 +270,7 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, cand
 			Candidates:   candidates,
 			Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
 			Results:      results,
+			TargetZone:   targetZone,
 		}, nil
 	}
 
@@ -303,6 +306,7 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, cand
 		Candidates:   candidates,
 		Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
 		Results:      results,
+		TargetZone:   targetZone,
 	}, nil
 }
 

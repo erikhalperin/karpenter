@@ -49,13 +49,19 @@ var errCandidateDeleting = fmt.Errorf("candidate is deleting")
 
 //nolint:gocyclo
 func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner,
-	schedCtx *scheduling.SchedulerContext, candidates ...*Candidate,
+	schedCtx *scheduling.SchedulerContext, targetZone string, candidates ...*Candidate,
 ) (scheduling.Results, error) {
 	candidateNames := sets.NewString(lo.Map(candidates, func(t *Candidate, i int) string { return t.Name() })...)
 	nodes := cluster.Nodes()
 	deletingNodes := nodes.Deleting()
 	stateNodes := lo.Filter(nodes.Active(), func(n *state.StateNode, _ int) bool {
-		return !candidateNames.Has(n.Name())
+		if candidateNames.Has(n.Name()) {
+			return false
+		}
+		if targetZone != "" && n.Labels()[corev1.LabelTopologyZone] != targetZone {
+			return false
+		}
+		return true
 	})
 
 	// We do one final check to ensure that the node that we are attempting to consolidate isn't

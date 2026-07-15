@@ -143,6 +143,7 @@ type Command struct {
 	Results      scheduling.Results
 	Candidates   []*Candidate
 	Replacements []*Replacement
+	TargetZone   string
 }
 
 type Decision string
