@@ -4995,4 +4995,94 @@ var _ = Describe("Consolidation", func() {
 			})).To(HaveLen(2))
 		})
 	})
+	Context("AZ-Sharded Consolidation", func() {
+		It("should consolidate nodes across two AZs independently", func() {
+			disruption.SetConsolidationTTL(time.Second)
+			ctx = options.ToContext(ctx, test.Options(test.OptionsFields{
+				MultiNodeConsolidationByAZEnabled: lo.ToPtr(true),
+			}))
+
+			rs := test.ReplicaSet()
+			ExpectApplied(ctx, env.Client, rs)
+			Expect(env.Client.Get(ctx, client.ObjectKeyFromObject(rs), rs)).To(Succeed())
+
+			pods := test.Pods(4, test.PodOptions{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels,
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion:         "apps/v1",
+							Kind:               "ReplicaSet",
+							Name:               rs.Name,
+							UID:                rs.UID,
+							Controller:         lo.ToPtr(true),
+							BlockOwnerDeletion: lo.ToPtr(true),
+						},
+					}},
+				ResourceRequirements: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceCPU: resource.MustParse("1"),
+					},
+				},
+			})
+
+			makeNodeClaim := func(zone string) (*v1.NodeClaim, *corev1.Node) {
+				nc, n := test.NodeClaimAndNode(v1.NodeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							v1.NodePoolLabelKey:            nodePool.Name,
+							corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+							v1.CapacityTypeLabelKey:        v1.CapacityTypeOnDemand,
+							corev1.LabelTopologyZone:       zone,
+						},
+					},
+					Status: v1.NodeClaimStatus{
+						Allocatable: map[corev1.ResourceName]resource.Quantity{
+							corev1.ResourceCPU:  resource.MustParse("8"),
+							corev1.ResourcePods: resource.MustParse("100"),
+						},
+					},
+				})
+				nc.StatusConditions().SetTrue(v1.ConditionTypeConsolidatable)
+				return nc, n
+			}
+
+			nc1a, n1a := makeNodeClaim("test-zone-1")
+			nc1b, n1b := makeNodeClaim("test-zone-1")
+			nc2a, n2a := makeNodeClaim("test-zone-2")
+			nc2b, n2b := makeNodeClaim("test-zone-2")
+
+			ExpectApplied(ctx, env.Client, rs, nodePool,
+				nc1a, n1a, nc1b, n1b, nc2a, n2a, nc2b, n2b,
+				pods[0], pods[1], pods[2], pods[3])
+
+			ExpectManualBinding(ctx, env.Client, pods[0], n1a)
+			ExpectManualBinding(ctx, env.Client, pods[1], n1b)
+			ExpectManualBinding(ctx, env.Client, pods[2], n2a)
+			ExpectManualBinding(ctx, env.Client, pods[3], n2b)
+
+			allNodes := []*corev1.Node{n1a, n1b, n2a, n2b}
+			allNodeClaims := []*v1.NodeClaim{nc1a, nc1b, nc2a, nc2b}
+			ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, nodeStateController, nodeClaimStateController, allNodes, allNodeClaims)
+
+			multiNodeConsolidation := disruption.NewMultiNodeConsolidation(disruption.MakeConsolidation(fakeClock, cluster, env.Client, prov, cloudProvider, recorder, queue))
+			budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, fakeClock, env.Client, cloudProvider, recorder, multiNodeConsolidation.Reason())
+			Expect(err).To(Succeed())
+
+			candidates, err := disruption.GetCandidates(ctx, cluster, env.Client, recorder, fakeClock, cloudProvider, multiNodeConsolidation.ShouldDisrupt, multiNodeConsolidation.Class(), queue)
+			Expect(err).To(Succeed())
+			Expect(len(candidates)).To(BeNumerically(">=", 4))
+
+			cmd, err := multiNodeConsolidation.ComputeCommand(ctx, budgets, candidates...)
+			Expect(err).To(Succeed())
+			Expect(cmd.Decision()).ToNot(Equal(disruption.NoOpDecision))
+
+			candidateZones := sets.NewString()
+			for _, c := range cmd.Candidates {
+				candidateZones.Insert(c.NodeClaim.Labels[corev1.LabelTopologyZone])
+			}
+			Expect(candidateZones.Len()).To(Equal(2))
+			Expect(candidateZones.Has("test-zone-1")).To(BeTrue())
+			Expect(candidateZones.Has("test-zone-2")).To(BeTrue())
+		})
+	})
 })

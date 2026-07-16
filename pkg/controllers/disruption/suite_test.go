@@ -240,6 +240,61 @@ var _ = Describe("Simulate Scheduling", func() {
 		Expect(err).To(Succeed())
 		Expect(results.PodErrors[pod]).To(BeNil())
 	})
+	It("should filter stateNodes by zone when targetZone is set", func() {
+		zone := mostExpensiveOffering.Requirements.Get(corev1.LabelTopologyZone).Any()
+		nodeClaims, nodes := test.NodeClaimsAndNodes(2, v1.NodeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Finalizers: []string{"karpenter.sh/test-finalizer"},
+				Labels: map[string]string{
+					v1.NodePoolLabelKey:            nodePool.Name,
+					corev1.LabelInstanceTypeStable: mostExpensiveInstance.Name,
+					v1.CapacityTypeLabelKey:        mostExpensiveOffering.Requirements.Get(v1.CapacityTypeLabelKey).Any(),
+					corev1.LabelTopologyZone:       zone,
+				},
+			},
+			Status: v1.NodeClaimStatus{
+				Allocatable: map[corev1.ResourceName]resource.Quantity{
+					corev1.ResourceCPU:  resource.MustParse("3"),
+					corev1.ResourcePods: resource.MustParse("100"),
+				},
+			},
+		})
+		ExpectApplied(ctx, env.Client, nodePool)
+		for i := 0; i < 2; i++ {
+			ExpectApplied(ctx, env.Client, nodeClaims[i], nodes[i])
+		}
+		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
+
+		pod := test.Pod(test.PodOptions{
+			ResourceRequirements: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU: resource.MustParse("2"),
+				},
+			},
+		})
+		ExpectApplied(ctx, env.Client, pod)
+		ExpectManualBinding(ctx, env.Client, pod, nodes[0])
+
+		nodePoolMap, nodePoolToInstanceTypesMap, err := disruption.BuildNodePoolMap(ctx, env.Client, cloudProvider)
+		Expect(err).To(Succeed())
+
+		pdbs, err := pdb.NewLimits(ctx, env.Client)
+		Expect(err).To(Succeed())
+
+		stateNode := ExpectStateNodeExists(cluster, nodes[0])
+		candidate, err := disruption.NewCandidate(ctx, env.Client, recorder, fakeClock, stateNode, pdbs, nodePoolMap, nodePoolToInstanceTypesMap, queue, disruption.GracefulDisruptionClass)
+		Expect(err).To(Succeed())
+
+		// With matching zone, simulation should succeed
+		results, err := disruption.SimulateScheduling(ctx, env.Client, cluster, prov, nil, zone, candidate)
+		Expect(err).To(Succeed())
+		Expect(results.PodErrors[pod]).To(BeNil())
+
+		// With a different zone, the pod should fail to schedule since no nodes are in that zone
+		results, err = disruption.SimulateScheduling(ctx, env.Client, cluster, prov, nil, "non-existent-zone", candidate)
+		Expect(err).To(Succeed())
+		Expect(results.PodErrors[pod]).ToNot(BeNil())
+	})
 	It("should allow multiple replace operations to happen successively", func() {
 		numNodes := 10
 		nodeClaims, nodes := test.NodeClaimsAndNodes(numNodes, v1.NodeClaim{

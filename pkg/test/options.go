@@ -49,6 +49,7 @@ type OptionsFields struct {
 	SingleNodeConsolidationTimeout      *time.Duration
 	MultiNodeConsolidationTimeout       *time.Duration
 	FeatureGates                        FeatureGates
+	MultiNodeConsolidationByAZEnabled   *bool
 }
 
 type FeatureGates struct {
@@ -89,5 +90,6 @@ func Options(overrides ...OptionsFields) *options.Options {
 			ReservedCapacity:        lo.FromPtrOr(opts.FeatureGates.ReservedCapacity, true),
 			SpotToSpotConsolidation: lo.FromPtrOr(opts.FeatureGates.SpotToSpotConsolidation, false),
 		},
+		MultiNodeConsolidationByAZEnabled: lo.FromPtrOr(opts.MultiNodeConsolidationByAZEnabled, false),
 	}
 }
