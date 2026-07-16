@@ -242,32 +242,30 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 	}
 
 	// Validate each AZ command in parallel
-	var wg2 sync.WaitGroup
-	var mu2 sync.Mutex
 	var validatedCommands []Command
-	errs2 := make(chan error, len(azCommands))
+	errs = make(chan error, len(azCommands))
 	for _, azCmd := range azCommands {
-		wg2.Add(1)
+		wg.Add(1)
 		go func() {
-			defer wg2.Done()
+			defer wg.Done()
 			validated, err := m.Validate(ctx, azCmd, consolidationTTL)
 			if err != nil {
 				if IsValidationError(err) {
 					log.FromContext(ctx).Info(fmt.Sprintf("sharded consolidation: %s failed validation: %s", azCmd.TargetZone, err))
 					return
 				}
-				errs2 <- err
+				errs <- err
 				return
 			}
-			mu2.Lock()
+			mu.Lock()
 			validatedCommands = append(validatedCommands, validated)
-			mu2.Unlock()
+			mu.Unlock()
 		}()
 	}
-	wg2.Wait()
-	close(errs2)
+	wg.Wait()
+	close(errs)
 	var nonValidationErrs []error
-	for err := range errs2 {
+	for err := range errs {
 		nonValidationErrs = append(nonValidationErrs, err)
 	}
 	if err := errors.Join(nonValidationErrs...); err != nil {
