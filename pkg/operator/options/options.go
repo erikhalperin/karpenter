@@ -90,6 +90,7 @@ type Options struct {
 	MinValuesPolicy                       MinValuesPolicy
 	FeatureGates                          FeatureGates
 	MultiNodeConsolidationByAZEnabled     bool
+	MultiNodeConsolidationMaxCandidates   int
 	ConsolidationExcludedNodePoolPrefixes string
 }
 
@@ -136,6 +137,7 @@ func (o *Options) AddFlags(fs *FlagSet) {
 	fs.StringVar(&o.minValuesPolicyRaw, "min-values-policy", env.WithDefaultString("MIN_VALUES_POLICY", string(MinValuesPolicyStrict)), "Min values policy for scheduling. Options include 'Strict' for existing behavior where min values are strictly enforced or 'BestEffort' where Karpenter relaxes min values when it isn't satisfied.")
 	fs.StringVar(&o.FeatureGates.inputStr, "feature-gates", env.WithDefaultString("FEATURE_GATES", "NodeRepair=false,ReservedCapacity=true,SpotToSpotConsolidation=false"), "Optional features can be enabled / disabled using feature gates. Current options are: NodeRepair, ReservedCapacity, and SpotToSpotConsolidation.")
 	fs.BoolVarWithEnv(&o.MultiNodeConsolidationByAZEnabled, "multi-node-consolidation-by-az-enabled", "MULTI_NODE_CONSOLIDATION_BY_AZ_ENABLED", false, "When set, multi-node consolidation runs per-AZ simulations in parallel, only looking at a single AZ for disruption and pod placement.")
+	fs.IntVar(&o.MultiNodeConsolidationMaxCandidates, "multi-node-consolidation-max-candidates", env.WithDefaultInt("MULTI_NODE_CONSOLIDATION_MAX_CANDIDATES", 100), "Maximum number of candidates to consider per multi-node consolidation batch.")
 	fs.StringVar(&o.ConsolidationExcludedNodePoolPrefixes, "consolidation-excluded-nodepool-prefixes", env.WithDefaultString("CONSOLIDATION_EXCLUDED_NODEPOOL_PREFIXES", ""), "Comma-separated list of NodePool name prefixes to exclude from consolidation.")
 }
 

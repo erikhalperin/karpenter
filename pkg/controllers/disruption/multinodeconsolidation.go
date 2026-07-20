@@ -76,9 +76,8 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 		return cmd, nil
 	}
 
-	// Only consider a maximum batch of 100 NodeClaims to save on computation.
-	// This could be further configurable in the future.
-	maxParallel := lo.Clamp(len(disruptableCandidates), 0, 100)
+	// Only consider a maximum batch of NodeClaims to save on computation.
+	maxParallel := lo.Clamp(len(disruptableCandidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
 	cmd, err := m.firstNConsolidationOption(ctx, disruptableCandidates, maxParallel, "", nil)
 	if err != nil {
 		return Command{}, err
@@ -234,7 +233,7 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			maxParallel := lo.Clamp(len(azCandidates), 0, 100)
+			maxParallel := lo.Clamp(len(azCandidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
 			cmd, err := m.firstNConsolidationOption(ctx, azCandidates, maxParallel, zone, schedCtx)
 			if err != nil {
 				errs <- err
