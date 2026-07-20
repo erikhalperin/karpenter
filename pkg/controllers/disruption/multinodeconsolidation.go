@@ -128,7 +128,16 @@ func (m *MultiNodeConsolidation) enforceBudgets(ctx context.Context, cmd Command
 	log.FromContext(ctx).Info(fmt.Sprintf("trimmed multi-node consolidation from %d to %d candidates due to disruption budgets", len(cmd.Candidates), len(trimmed)))
 
 	newCmd, err := m.computeConsolidation(ctx, nil, cmd.TargetZone, trimmed...)
-	return newCmd, true, err
+	if err != nil {
+		return Command{}, true, err
+	}
+	if newCmd.Decision() == ReplaceDecision {
+		newCmd.Replacements[0].InstanceTypeOptions, err = filterOutSameType(newCmd.Replacements[0], trimmed)
+		if err != nil || len(newCmd.Replacements[0].InstanceTypeOptions) == 0 {
+			return Command{}, true, nil
+		}
+	}
+	return newCmd, true, nil
 }
 
 // firstNConsolidationOption looks at the first N NodeClaims to determine if they can all be consolidated at once.  The
