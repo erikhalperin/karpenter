@@ -63,32 +63,32 @@ type FeatureGates struct {
 
 // Options contains all CLI flags / env vars for karpenter-core. It adheres to the options.Injectable interface.
 type Options struct {
-	ServiceName                           string
-	MetricsPort                           int
-	HealthProbePort                       int
-	KubeClientQPS                         int
-	KubeClientBurst                       int
-	EnableProfiling                       bool
-	DisableLeaderElection                 bool
-	LeaderElectionName                    string
-	LeaderElectionNamespace               string
-	LeaseDuration                         time.Duration
-	RenewDeadline                         time.Duration
-	RetryPeriod                           time.Duration
-	MemoryLimit                           int64
-	CPURequests                           int64
-	LogLevel                              string
-	LogOutputPaths                        string
-	LogErrorOutputPaths                   string
-	BatchMaxDuration                      time.Duration
-	BatchIdleDuration                     time.Duration
-	SingleNodeConsolidationTimeout        time.Duration
-	MultiNodeConsolidationTimeout         time.Duration
-	preferencePolicyRaw                   string
-	PreferencePolicy                      PreferencePolicy
-	minValuesPolicyRaw                    string
-	MinValuesPolicy                       MinValuesPolicy
-	FeatureGates                          FeatureGates
+	ServiceName             string
+	MetricsPort             int
+	HealthProbePort         int
+	KubeClientQPS           int
+	KubeClientBurst         int
+	EnableProfiling         bool
+	DisableLeaderElection   bool
+	LeaderElectionName      string
+	LeaderElectionNamespace string
+	LeaseDuration           time.Duration
+	RenewDeadline           time.Duration
+	RetryPeriod             time.Duration
+	MemoryLimit             int64
+	CPURequests             int64
+	LogLevel                string
+	LogOutputPaths          string
+	LogErrorOutputPaths     string
+	BatchMaxDuration                    time.Duration
+	BatchIdleDuration                   time.Duration
+	SingleNodeConsolidationTimeout      time.Duration
+	MultiNodeConsolidationTimeout       time.Duration
+	preferencePolicyRaw                 string
+	PreferencePolicy                    PreferencePolicy
+	minValuesPolicyRaw                  string
+	MinValuesPolicy                     MinValuesPolicy
+	FeatureGates                        FeatureGates
 	MultiNodeConsolidationByAZEnabled     bool
 	MultiNodeConsolidationMaxCandidates   int
 	ConsolidationExcludedNodePoolPrefixes string
