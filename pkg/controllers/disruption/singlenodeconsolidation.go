@@ -105,7 +105,7 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 		}
 		if _, err = s.Validate(ctx, cmd, consolidationTTL); err != nil {
 			if IsValidationError(err) {
-				log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info("abandoning single-node consolidation attempt due to pod churn, command is no longer valid")
+				log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info(fmt.Sprintf("abandoning single-node consolidation attempt due to pod churn, command is no longer valid: %s", err))
 				return Command{}, nil
 			}
 			return Command{}, fmt.Errorf("validating consolidation, %w", err)

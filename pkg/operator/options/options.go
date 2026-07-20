@@ -63,33 +63,34 @@ type FeatureGates struct {
 
 // Options contains all CLI flags / env vars for karpenter-core. It adheres to the options.Injectable interface.
 type Options struct {
-	ServiceName             string
-	MetricsPort             int
-	HealthProbePort         int
-	KubeClientQPS           int
-	KubeClientBurst         int
-	EnableProfiling         bool
-	DisableLeaderElection   bool
-	LeaderElectionName      string
-	LeaderElectionNamespace string
-	LeaseDuration           time.Duration
-	RenewDeadline           time.Duration
-	RetryPeriod             time.Duration
-	MemoryLimit             int64
-	CPURequests             int64
-	LogLevel                string
-	LogOutputPaths          string
-	LogErrorOutputPaths     string
-	BatchMaxDuration                    time.Duration
-	BatchIdleDuration                   time.Duration
-	SingleNodeConsolidationTimeout      time.Duration
-	MultiNodeConsolidationTimeout       time.Duration
-	preferencePolicyRaw                 string
-	PreferencePolicy                    PreferencePolicy
-	minValuesPolicyRaw                  string
-	MinValuesPolicy                     MinValuesPolicy
-	FeatureGates                        FeatureGates
-	MultiNodeConsolidationByAZEnabled   bool
+	ServiceName                           string
+	MetricsPort                           int
+	HealthProbePort                       int
+	KubeClientQPS                         int
+	KubeClientBurst                       int
+	EnableProfiling                       bool
+	DisableLeaderElection                 bool
+	LeaderElectionName                    string
+	LeaderElectionNamespace               string
+	LeaseDuration                         time.Duration
+	RenewDeadline                         time.Duration
+	RetryPeriod                           time.Duration
+	MemoryLimit                           int64
+	CPURequests                           int64
+	LogLevel                              string
+	LogOutputPaths                        string
+	LogErrorOutputPaths                   string
+	BatchMaxDuration                      time.Duration
+	BatchIdleDuration                     time.Duration
+	SingleNodeConsolidationTimeout        time.Duration
+	MultiNodeConsolidationTimeout         time.Duration
+	preferencePolicyRaw                   string
+	PreferencePolicy                      PreferencePolicy
+	minValuesPolicyRaw                    string
+	MinValuesPolicy                       MinValuesPolicy
+	FeatureGates                          FeatureGates
+	MultiNodeConsolidationByAZEnabled     bool
+	ConsolidationExcludedNodePoolPrefixes string
 }
 
 type FlagSet struct {
@@ -135,6 +136,7 @@ func (o *Options) AddFlags(fs *FlagSet) {
 	fs.StringVar(&o.minValuesPolicyRaw, "min-values-policy", env.WithDefaultString("MIN_VALUES_POLICY", string(MinValuesPolicyStrict)), "Min values policy for scheduling. Options include 'Strict' for existing behavior where min values are strictly enforced or 'BestEffort' where Karpenter relaxes min values when it isn't satisfied.")
 	fs.StringVar(&o.FeatureGates.inputStr, "feature-gates", env.WithDefaultString("FEATURE_GATES", "NodeRepair=false,ReservedCapacity=true,SpotToSpotConsolidation=false"), "Optional features can be enabled / disabled using feature gates. Current options are: NodeRepair, ReservedCapacity, and SpotToSpotConsolidation.")
 	fs.BoolVarWithEnv(&o.MultiNodeConsolidationByAZEnabled, "multi-node-consolidation-by-az-enabled", "MULTI_NODE_CONSOLIDATION_BY_AZ_ENABLED", false, "When set, multi-node consolidation runs per-AZ simulations in parallel, only looking at a single AZ for disruption and pod placement.")
+	fs.StringVar(&o.ConsolidationExcludedNodePoolPrefixes, "consolidation-excluded-nodepool-prefixes", env.WithDefaultString("CONSOLIDATION_EXCLUDED_NODEPOOL_PREFIXES", ""), "Comma-separated list of NodePool name prefixes to exclude from consolidation.")
 }
 
 func (o *Options) Parse(fs *FlagSet, args ...string) error {

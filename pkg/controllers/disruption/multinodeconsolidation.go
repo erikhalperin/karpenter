@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 
@@ -54,39 +55,22 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 	}
 	candidates = m.sortCandidates(candidates)
 
-	// In order, filter out all candidates that would violate the budget.
-	// Since multi-node consolidation relies on the ordering of
-	// these candidates, and does computation in batches of these nodes by
-	// simulateScheduling(nodes[0, n]), doing a binary search on n to find
-	// the optimal consolidation command, this pre-filters out nodes that
-	// would have violated the budget anyway, preserving the ordering
-	// and only considering a number of nodes that can be disrupted.
+	// Filter out candidates with no reschedulable pods, but but we will limit on the disruption budget
+	// after we compute nodes for disruption
 	disruptableCandidates := make([]*Candidate, 0, len(candidates))
-	constrainedByBudgets := false
 	for _, candidate := range candidates {
-		// If there's disruptions allowed for the candidate's nodepool,
-		// add it to the list of candidates, and decrement the budget.
-		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
-			constrainedByBudgets = true
-			continue
-		}
-		// Filter out empty candidates. If there was an empty node that wasn't consolidated before this, we should
-		// assume that it was due to budgets. If we don't filter out budgets, users who set a budget for `empty`
-		// can find their nodes disrupted here.
 		if len(candidate.reschedulablePods) == 0 {
 			continue
 		}
-		// set constrainedByBudgets to true if any node was a candidate but was constrained by a budget
 		disruptableCandidates = append(disruptableCandidates, candidate)
-		disruptionBudgetMapping[candidate.NodePool.Name]--
 	}
 
 	if options.FromContext(ctx).MultiNodeConsolidationByAZEnabled {
-		cmd, hadCandidates, err := m.shardedConsolidation(ctx, disruptableCandidates)
+		cmd, hadCandidates, err := m.shardedConsolidation(ctx, disruptableCandidates, disruptionBudgetMapping)
 		if err != nil {
 			return Command{}, err
 		}
-		if cmd.Decision() == NoOpDecision && !constrainedByBudgets && !hadCandidates {
+		if cmd.Decision() == NoOpDecision && !hadCandidates {
 			m.markConsolidated()
 		}
 		return cmd, nil
@@ -100,11 +84,16 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 		return Command{}, err
 	}
 
+	trimmedByBudget := false
+	if cmd.Decision() != NoOpDecision {
+		cmd, trimmedByBudget, err = m.enforceBudgets(ctx, cmd, disruptionBudgetMapping)
+		if err != nil {
+			return Command{}, err
+		}
+	}
+
 	if cmd.Decision() == NoOpDecision {
-		// if there are no candidates because of a budget, don't mark
-		// as consolidated, as it's possible it should be consolidatable
-		// the next time we try to disrupt.
-		if !constrainedByBudgets {
+		if !trimmedByBudget {
 			m.markConsolidated()
 		}
 		return cmd, nil
@@ -112,12 +101,43 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 
 	if cmd, err = m.Validate(ctx, cmd, consolidationTTL); err != nil {
 		if IsValidationError(err) {
-			log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info("abandoning multi-node consolidation attempt due to pod churn, command is no longer valid")
+			log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info(fmt.Sprintf("abandoning multi-node consolidation attempt due to pod churn, command is no longer valid: %s", err))
 			return Command{}, nil
 		}
 		return Command{}, fmt.Errorf("validating consolidation, %w", err)
 	}
 	return cmd, nil
+}
+
+// enforceBudgets trims a consolidation command to fit within disruption budgets. For delete commands,
+// candidates are trimmed down per NodePool. For replace commands, the trimmed down candidates are re-simulated
+// since replacement may differ.
+func (m *MultiNodeConsolidation) enforceBudgets(ctx context.Context, cmd Command, budgets map[string]int) (Command, bool, error) {
+	var trimmed []*Candidate
+	for _, c := range cmd.Candidates {
+		if budgets[c.NodePool.Name] <= 0 {
+			continue
+		}
+		trimmed = append(trimmed, c)
+		budgets[c.NodePool.Name]--
+	}
+
+	if len(trimmed) == len(cmd.Candidates) {
+		return cmd, false, nil
+	}
+	if len(trimmed) < 2 {
+		return Command{}, true, nil
+	}
+
+	log.FromContext(ctx).Info(fmt.Sprintf("trimmed multi-node consolidation from %d to %d candidates due to disruption budgets", len(cmd.Candidates), len(trimmed)))
+
+	if cmd.Decision() == DeleteDecision {
+		cmd.Candidates = trimmed
+		return cmd, true, nil
+	}
+
+	newCmd, err := m.computeConsolidation(ctx, nil, cmd.TargetZone, trimmed...)
+	return newCmd, true, err
 }
 
 // firstNConsolidationOption looks at the first N NodeClaims to determine if they can all be consolidated at once.  The
@@ -186,7 +206,7 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	return lastSavedCommand, nil
 }
 
-func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candidates []*Candidate) (Command, bool, error) {
+func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int) (Command, bool, error) {
 	azGroups := map[string][]*Candidate{}
 	for _, candidate := range candidates {
 		azGroups[candidate.zone] = append(azGroups[candidate.zone], candidate)
@@ -244,14 +264,22 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 		return Command{}, false, nil
 	}
 
-	// Validate each AZ command in parallel
 	var validatedCommands []Command
 	errs = make(chan error, len(azCommands))
 	for _, azCmd := range azCommands {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			validated, err := m.Validate(ctx, azCmd, consolidationTTL)
+			// Because NodePools are limited to a single AZ, we can calculate the disruption budget independently per AZ
+			budgeted, _, budgetErr := m.enforceBudgets(ctx, azCmd, maps.Clone(disruptionBudgetMapping))
+			if budgetErr != nil {
+				errs <- budgetErr
+				return
+			}
+			if budgeted.Decision() == NoOpDecision {
+				return
+			}
+			validated, err := m.Validate(ctx, budgeted, consolidationTTL)
 			if err != nil {
 				if IsValidationError(err) {
 					log.FromContext(ctx).Info(fmt.Sprintf("sharded consolidation: %s failed validation: %s", azCmd.TargetZone, err))

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/awslabs/operatorpkg/serrors"
@@ -86,7 +87,23 @@ func (c *consolidation) markConsolidated() {
 }
 
 // ShouldDisrupt is a predicate used to filter candidates
-func (c *consolidation) ShouldDisrupt(_ context.Context, cn *Candidate) bool {
+func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
+	prefixes := options.FromContext(ctx).ConsolidationExcludedNodePoolPrefixes
+	for _, prefix := range strings.Split(prefixes, ",") {
+		if prefix == "" {
+			continue
+		}
+		if strings.HasPrefix(cn.NodePool.Name, strings.TrimSpace(prefix)) {
+			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Nodepool has excluded prefix %s", prefix))...)
+			return false
+		}
+	}
+	for _, p := range cn.reschedulablePods {
+		if p.Namespace == "overprovisioning" {
+			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, "Node has overprovisioning pod")...)
+			return false
+		}
+	}
 	// We need the following to know what the price of the instance for price comparison. If one of these doesn't exist, we can't
 	// compute consolidation decisions for this candidate.
 	// 1. Instance Type
