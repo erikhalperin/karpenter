@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"sync"
 
@@ -270,7 +269,11 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 		go func() {
 			defer wg.Done()
 			// Because NodePools are limited to a single AZ, we can calculate the disruption budget independently per AZ
-			budgeted, _, budgetErr := m.enforceBudgets(ctx, azCmd, maps.Clone(disruptionBudgetMapping))
+			budgetCopy := make(map[string]int, len(disruptionBudgetMapping))
+				for k, v := range disruptionBudgetMapping {
+					budgetCopy[k] = v
+				}
+				budgeted, _, budgetErr := m.enforceBudgets(ctx, azCmd, budgetCopy)
 			if budgetErr != nil {
 				errs <- budgetErr
 				return
