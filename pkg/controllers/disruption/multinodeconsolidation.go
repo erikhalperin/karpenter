@@ -196,6 +196,9 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 		azCounts[zone] = len(azCandidates)
 	}
 	log.FromContext(ctx).Info("sharded consolidation: starting", "candidates", azCounts)
+	if log.FromContext(ctx).V(1).Enabled() {
+		log.FromContext(ctx).V(1).Info("sharded consolidation:", "candidateDetails", candidateDetails(candidates))
+	}
 
 	schedCtx, err := m.provisioner.ResolveSchedulerContext(ctx)
 	if err != nil {

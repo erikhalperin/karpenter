@@ -127,6 +127,28 @@ func (c *consolidation) sortCandidates(candidates []*Candidate) []*Candidate {
 	return candidates
 }
 
+func candidateDetails(candidates []*Candidate) []map[string]interface{} {
+	details := make([]map[string]interface{}, 0, len(candidates))
+	for _, c := range candidates {
+		allocatable := c.Allocatable()
+		requests := c.PodRequests()
+		var cpuUtil, memUtil float64
+		if allocCPU := allocatable.Cpu().AsApproximateFloat64(); allocCPU > 0 {
+			cpuUtil = requests.Cpu().AsApproximateFloat64() / allocCPU * 100
+		}
+		if allocMem := allocatable.Memory().AsApproximateFloat64(); allocMem > 0 {
+			memUtil = requests.Memory().AsApproximateFloat64() / allocMem * 100
+		}
+		details = append(details, map[string]interface{}{
+			"node":     c.Name(),
+			"nodepool": c.NodePool.Name,
+			"cpu":      fmt.Sprintf("%.1f%%", cpuUtil),
+			"mem":      fmt.Sprintf("%.1f%%", memUtil),
+		})
+	}
+	return details
+}
+
 // computeConsolidation computes a consolidation action to take
 //
 // nolint:gocyclo

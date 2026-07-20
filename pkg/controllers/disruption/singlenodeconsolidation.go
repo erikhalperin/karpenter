@@ -69,7 +69,9 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 	for i, candidate := range candidates {
 		if s.clock.Now().After(timeout) {
 			ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: s.ConsolidationType()})
-			log.FromContext(ctx).V(1).Info(fmt.Sprintf("abandoning single-node consolidation due to timeout after evaluating %d candidates", i))
+			if log.FromContext(ctx).V(1).Enabled() {
+				log.FromContext(ctx).V(1).Info(fmt.Sprintf("abandoning single-node consolidation due to timeout after evaluating %d candidates", i), "candidates", candidateDetails(candidates[:i]))
+			}
 
 			s.PreviouslyUnseenNodePools = unseenNodePools
 
