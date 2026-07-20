@@ -52,7 +52,7 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 	if m.IsConsolidated() {
 		return Command{}, nil
 	}
-	candidates = m.sortCandidates(candidates)
+	candidates = m.sortCandidates(ctx, candidates)
 
 	// Filter out candidates with no reschedulable pods, but but we will limit on the disruption budget
 	// after we compute nodes for disruption
@@ -107,9 +107,7 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 	return cmd, nil
 }
 
-// enforceBudgets trims a consolidation command to fit within disruption budgets. For delete commands,
-// candidates are trimmed down per NodePool. For replace commands, the trimmed down candidates are re-simulated
-// since replacement may differ.
+// enforceBudgets trims a consolidation command to fit within disruption budgets. If candidates are trimmed, the trimmed set is resimulated
 func (m *MultiNodeConsolidation) enforceBudgets(ctx context.Context, cmd Command, budgets map[string]int) (Command, bool, error) {
 	var trimmed []*Candidate
 	for _, c := range cmd.Candidates {
@@ -128,11 +126,6 @@ func (m *MultiNodeConsolidation) enforceBudgets(ctx context.Context, cmd Command
 	}
 
 	log.FromContext(ctx).Info(fmt.Sprintf("trimmed multi-node consolidation from %d to %d candidates due to disruption budgets", len(cmd.Candidates), len(trimmed)))
-
-	if cmd.Decision() == DeleteDecision {
-		cmd.Candidates = trimmed
-		return cmd, true, nil
-	}
 
 	newCmd, err := m.computeConsolidation(ctx, nil, cmd.TargetZone, trimmed...)
 	return newCmd, true, err
@@ -270,10 +263,10 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 			defer wg.Done()
 			// Because NodePools are limited to a single AZ, we can calculate the disruption budget independently per AZ
 			budgetCopy := make(map[string]int, len(disruptionBudgetMapping))
-				for k, v := range disruptionBudgetMapping {
-					budgetCopy[k] = v
-				}
-				budgeted, _, budgetErr := m.enforceBudgets(ctx, azCmd, budgetCopy)
+			for k, v := range disruptionBudgetMapping {
+				budgetCopy[k] = v
+			}
+			budgeted, _, budgetErr := m.enforceBudgets(ctx, azCmd, budgetCopy)
 			if budgetErr != nil {
 				errs <- budgetErr
 				return

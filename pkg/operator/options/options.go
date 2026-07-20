@@ -91,7 +91,7 @@ type Options struct {
 	FeatureGates                        FeatureGates
 	MultiNodeConsolidationByAZEnabled     bool
 	MultiNodeConsolidationMaxCandidates   int
-	ConsolidationExcludedNodePoolPrefixes string
+	DeprioritizedNodePoolPrefixes string
 }
 
 type FlagSet struct {
@@ -138,7 +138,7 @@ func (o *Options) AddFlags(fs *FlagSet) {
 	fs.StringVar(&o.FeatureGates.inputStr, "feature-gates", env.WithDefaultString("FEATURE_GATES", "NodeRepair=false,ReservedCapacity=true,SpotToSpotConsolidation=false"), "Optional features can be enabled / disabled using feature gates. Current options are: NodeRepair, ReservedCapacity, and SpotToSpotConsolidation.")
 	fs.BoolVarWithEnv(&o.MultiNodeConsolidationByAZEnabled, "multi-node-consolidation-by-az-enabled", "MULTI_NODE_CONSOLIDATION_BY_AZ_ENABLED", false, "When set, multi-node consolidation runs per-AZ simulations in parallel, only looking at a single AZ for disruption and pod placement.")
 	fs.IntVar(&o.MultiNodeConsolidationMaxCandidates, "multi-node-consolidation-max-candidates", env.WithDefaultInt("MULTI_NODE_CONSOLIDATION_MAX_CANDIDATES", 100), "Maximum number of candidates to consider per multi-node consolidation batch.")
-	fs.StringVar(&o.ConsolidationExcludedNodePoolPrefixes, "consolidation-excluded-nodepool-prefixes", env.WithDefaultString("CONSOLIDATION_EXCLUDED_NODEPOOL_PREFIXES", ""), "Comma-separated list of NodePool name prefixes to exclude from consolidation.")
+	fs.StringVar(&o.DeprioritizedNodePoolPrefixes, "deprioritized-nodepool-prefixes", env.WithDefaultString("DEPRIORITIZED_NODEPOOL_PREFIXES", ""), "Comma-separated list of NodePool name prefixes to deprioritize during single and multi node consolidation.")
 }
 
 func (o *Options) Parse(fs *FlagSet, args ...string) error {

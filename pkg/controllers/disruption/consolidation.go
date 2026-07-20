@@ -88,16 +88,6 @@ func (c *consolidation) markConsolidated() {
 
 // ShouldDisrupt is a predicate used to filter candidates
 func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
-	prefixes := options.FromContext(ctx).ConsolidationExcludedNodePoolPrefixes
-	for _, prefix := range strings.Split(prefixes, ",") {
-		if prefix == "" {
-			continue
-		}
-		if strings.HasPrefix(cn.NodePool.Name, strings.TrimSpace(prefix)) {
-			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("Nodepool has excluded prefix %s", prefix))...)
-			return false
-		}
-	}
 	for _, p := range cn.reschedulablePods {
 		if p.Namespace == "overprovisioning" {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, "Node has overprovisioning pod")...)
@@ -137,11 +127,37 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 }
 
 // sortCandidates sorts candidates by disruption cost (where the lowest disruption cost is first) and returns the result
-func (c *consolidation) sortCandidates(candidates []*Candidate) []*Candidate {
+func (c *consolidation) sortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
 	sort.Slice(candidates, func(i int, j int) bool {
 		return candidates[i].DisruptionCost < candidates[j].DisruptionCost
 	})
-	return candidates
+	return deprioritizePrefixes(ctx, candidates)
+}
+
+func hasDeprioritizedPrefix(ctx context.Context, c *Candidate) bool {
+	prefixes := options.FromContext(ctx).DeprioritizedNodePoolPrefixes
+	for _, prefix := range strings.Split(prefixes, ",") {
+		if prefix == "" {
+			// Prevent trailing comma from matching all prefixes
+			continue
+		}
+		if strings.HasPrefix(c.NodePool.Name, strings.TrimSpace(prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+func deprioritizePrefixes(ctx context.Context, candidates []*Candidate) []*Candidate {
+	var front, back []*Candidate
+	for _, c := range candidates {
+		if hasDeprioritizedPrefix(ctx, c) {
+			back = append(back, c)
+		} else {
+			front = append(front, c)
+		}
+	}
+	return append(front, back...)
 }
 
 func candidateDetails(candidates []*Candidate) []map[string]interface{} {

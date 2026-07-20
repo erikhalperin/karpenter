@@ -146,7 +146,8 @@ func (s *SingleNodeConsolidation) SortCandidates(ctx context.Context, candidates
 		return candidates[i].DisruptionCost < candidates[j].DisruptionCost
 	})
 
-	return s.shuffleCandidates(ctx, lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
+	shuffled := s.shuffleCandidates(ctx, lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
+	return deprioritizePrefixes(ctx, shuffled)
 }
 
 func (s *SingleNodeConsolidation) shuffleCandidates(ctx context.Context, nodePoolCandidates map[string][]*Candidate) []*Candidate {
