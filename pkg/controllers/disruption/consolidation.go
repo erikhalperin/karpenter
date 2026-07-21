@@ -131,30 +131,29 @@ func (c *consolidation) sortCandidates(ctx context.Context, candidates []*Candid
 	sort.Slice(candidates, func(i int, j int) bool {
 		return candidates[i].DisruptionCost < candidates[j].DisruptionCost
 	})
-	return deprioritizePrefixes(ctx, candidates)
+	return prioritizePrefixes(ctx, candidates)
 }
 
-func hasDeprioritizedPrefix(ctx context.Context, c *Candidate) bool {
-	prefixes := options.FromContext(ctx).DeprioritizedNodePoolPrefixes
-	for _, prefix := range strings.Split(prefixes, ",") {
-		if prefix == "" {
-			// Prevent trailing comma from matching all prefixes
-			continue
-		}
-		if strings.HasPrefix(c.NodePool.Name, strings.TrimSpace(prefix)) {
+func hasPrioritizedPrefix(prefixes []string, c *Candidate) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(c.NodePool.Name, prefix) {
 			return true
 		}
 	}
 	return false
 }
 
-func deprioritizePrefixes(ctx context.Context, candidates []*Candidate) []*Candidate {
+func prioritizePrefixes(ctx context.Context, candidates []*Candidate) []*Candidate {
+	prefixes := options.FromContext(ctx).PrioritizedNodePoolPrefixes
+	if len(prefixes) == 0 {
+		return candidates
+	}
 	var front, back []*Candidate
 	for _, c := range candidates {
-		if hasDeprioritizedPrefix(ctx, c) {
-			back = append(back, c)
-		} else {
+		if hasPrioritizedPrefix(prefixes, c) {
 			front = append(front, c)
+		} else {
+			back = append(back, c)
 		}
 	}
 	return append(front, back...)

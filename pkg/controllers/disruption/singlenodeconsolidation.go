@@ -147,7 +147,7 @@ func (s *SingleNodeConsolidation) SortCandidates(ctx context.Context, candidates
 	})
 
 	shuffled := s.shuffleCandidates(ctx, lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
-	return deprioritizePrefixes(ctx, shuffled)
+	return prioritizePrefixes(ctx, shuffled)
 }
 
 func (s *SingleNodeConsolidation) shuffleCandidates(ctx context.Context, nodePoolCandidates map[string][]*Candidate) []*Candidate {
