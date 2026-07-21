@@ -143,8 +143,22 @@ func hasPrioritizedPrefix(prefixes []string, c *Candidate) bool {
 	return false
 }
 
+func parsePrefixes(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var result []string
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			result = append(result, s)
+		}
+	}
+	return result
+}
+
 func prioritizePrefixes(ctx context.Context, candidates []*Candidate) []*Candidate {
-	prefixes := options.FromContext(ctx).PrioritizedNodePoolPrefixes
+	prefixes := parsePrefixes(options.FromContext(ctx).PrioritizedNodePoolPrefixes)
 	if len(prefixes) == 0 {
 		return candidates
 	}

@@ -22,7 +22,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/samber/lo"
@@ -92,8 +91,7 @@ type Options struct {
 	FeatureGates                        FeatureGates
 	MultiNodeConsolidationByAZEnabled     bool
 	MultiNodeConsolidationMaxCandidates   int
-	prioritizedNodePoolPrefixesRaw string
-	PrioritizedNodePoolPrefixes []string
+	PrioritizedNodePoolPrefixes string
 }
 
 type FlagSet struct {
@@ -140,7 +138,7 @@ func (o *Options) AddFlags(fs *FlagSet) {
 	fs.StringVar(&o.FeatureGates.inputStr, "feature-gates", env.WithDefaultString("FEATURE_GATES", "NodeRepair=false,ReservedCapacity=true,SpotToSpotConsolidation=false"), "Optional features can be enabled / disabled using feature gates. Current options are: NodeRepair, ReservedCapacity, and SpotToSpotConsolidation.")
 	fs.BoolVarWithEnv(&o.MultiNodeConsolidationByAZEnabled, "multi-node-consolidation-by-az-enabled", "MULTI_NODE_CONSOLIDATION_BY_AZ_ENABLED", false, "When set, multi-node consolidation runs per-AZ simulations in parallel, only looking at a single AZ for disruption and pod placement.")
 	fs.IntVar(&o.MultiNodeConsolidationMaxCandidates, "multi-node-consolidation-max-candidates", env.WithDefaultInt("MULTI_NODE_CONSOLIDATION_MAX_CANDIDATES", 100), "Maximum number of candidates to consider per multi-node consolidation batch.")
-	fs.StringVar(&o.prioritizedNodePoolPrefixesRaw, "prioritized-nodepool-prefixes", env.WithDefaultString("PRIORITIZED_NODEPOOL_PREFIXES", ""), "Comma-separated list of NodePool name prefixes to prioritize during single and multi node consolidation.")
+	fs.StringVar(&o.PrioritizedNodePoolPrefixes, "prioritized-nodepool-prefixes", env.WithDefaultString("PRIORITIZED_NODEPOOL_PREFIXES", ""), "Comma-separated list of NodePool name prefixes to prioritize during single and multi node consolidation.")
 }
 
 func (o *Options) Parse(fs *FlagSet, args ...string) error {
@@ -169,7 +167,6 @@ func (o *Options) Parse(fs *FlagSet, args ...string) error {
 	o.FeatureGates = gates
 	o.PreferencePolicy = PreferencePolicy(o.preferencePolicyRaw)
 	o.MinValuesPolicy = MinValuesPolicy(o.minValuesPolicyRaw)
-	o.PrioritizedNodePoolPrefixes = parsePrioritizedNodePoolPrefixes(o.prioritizedNodePoolPrefixesRaw)
 	return nil
 }
 
@@ -205,20 +202,6 @@ func ParseFeatureGates(gateStr string) (FeatureGates, error) {
 	}
 
 	return gates, nil
-}
-
-func parsePrioritizedNodePoolPrefixes(raw string) []string {
-	if raw == "" {
-		return nil
-	}
-	var result []string
-	for _, s := range strings.Split(raw, ",") {
-		s = strings.TrimSpace(s)
-		if s != "" {
-			result = append(result, s)
-		}
-	}
-	return result
 }
 
 func ToContext(ctx context.Context, opts *Options) context.Context {
