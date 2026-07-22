@@ -25,10 +25,12 @@ import (
 	"github.com/samber/lo"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	"sigs.k8s.io/karpenter/pkg/controllers/provisioning"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/controllers/state"
 	"sigs.k8s.io/karpenter/pkg/events"
 )
@@ -143,35 +145,59 @@ func NewMultiConsolidationValidator(c consolidation) *ConsolidationValidator {
 }
 
 func (c *ConsolidationValidator) Validate(ctx context.Context, cmd Command, validationPeriod time.Duration) (Command, error) {
-	if err := c.isValid(ctx, cmd, validationPeriod); err != nil {
-		return Command{}, err
-	}
-	return cmd, nil
-}
-
-func (c *ConsolidationValidator) isValid(ctx context.Context, cmd Command, validationPeriod time.Duration) error {
-	var err error
 	// TODO: see if this check can be removed, as written, consolidation tests begin hanging with its removal
 	if validationPeriod > 0 {
 		select {
 		case <-ctx.Done():
-			return errors.New("context canceled")
+			return Command{}, errors.New("context canceled")
 		case <-c.clock.After(validationPeriod):
 		}
 	}
-	validatedCandidates, err := c.validateCandidates(ctx, cmd.Candidates...)
+
+	isMultiNodeDelete := len(cmd.Candidates) > 1 && cmd.Decision() == DeleteDecision
+
+	validatedCandidates, err := c.refreshAndFilterCandidates(ctx, cmd.Candidates...)
 	if err != nil {
-		return err
+		return Command{}, err
 	}
-	if err := c.validateCommand(ctx, cmd, validatedCandidates); err != nil {
-		return err
+	partialValidation := false
+	if len(validatedCandidates) != len(cmd.Candidates) {
+		// Only multi-node delete commands are allowed partial validations
+		if !isMultiNodeDelete || len(validatedCandidates) < 2 {
+			return Command{}, NewValidationError(fmt.Errorf("%d candidates are no longer valid", len(cmd.Candidates)-len(validatedCandidates)))
+		}
+		log.FromContext(ctx).Info(fmt.Sprintf("partial validation: %d of %d multi-node delete candidates still valid", len(validatedCandidates), len(cmd.Candidates)))
+		cmd.Candidates = validatedCandidates
+		partialValidation = true
 	}
+
+	// Resimulate disruption with the validated candidates
+	results, err := c.validateCommand(ctx, cmd, validatedCandidates)
+	if err != nil {
+		return Command{}, err
+	}
+	// Assign the results from the validation because if we filtered/partial validated candidates
+	// from above, the results will be old
+	if partialValidation {
+		cmd.Results = results
+	}
+
 	// Revalidate candidates after validating the command. This mitigates the chance of a race condition outlined in
 	// the following GitHub issue: https://github.com/kubernetes-sigs/karpenter/issues/1167.
-	if _, err = c.validateCandidates(ctx, validatedCandidates...); err != nil {
-		return err
+	revalidatedCandidates, err := c.refreshAndFilterCandidates(ctx, validatedCandidates...)
+	if err != nil {
+		return Command{}, err
 	}
-	return nil
+	if len(revalidatedCandidates) != len(validatedCandidates) {
+		if !isMultiNodeDelete || len(revalidatedCandidates) < 2 {
+			return Command{}, NewValidationError(fmt.Errorf("%d candidates are no longer valid after revalidation", len(validatedCandidates)-len(revalidatedCandidates)))
+		}
+		// We don't resimulate again, as it would be less valuable because the validation simulation took much less time than the original decision simulation(s)
+		log.FromContext(ctx).Info(fmt.Sprintf("partial revalidation: %d of %d multi-node delete candidates still valid", len(revalidatedCandidates), len(validatedCandidates)))
+		cmd.Candidates = revalidatedCandidates
+	}
+
+	return cmd, nil
 }
 
 func (e *EmptinessValidator) validateCandidates(ctx context.Context, candidates ...*Candidate) ([]*Candidate, error) {
@@ -207,59 +233,70 @@ func (e *EmptinessValidator) validateCandidates(ctx context.Context, candidates 
 	return nil, NewValidationError(fmt.Errorf("%d candidates failed validation because it they were nominated for a pod or would violate disruption budgets", len(candidates)))
 }
 
-// ValidateCandidates gets the current representation of the provided candidates and ensures that they are all still valid.
-// For a candidate to still be valid, the following conditions must be met:
-//
-//	a. It must pass the global candidate filtering logic (no blocking PDBs, no do-not-disrupt annotation, etc)
-//	b. It must not have any pods nominated for it
-//	c. It must still be disruptable without violating node disruption budgets
-//
-// If these conditions are met for all candidates, ValidateCandidates returns a slice with the updated representations.
-func (c *ConsolidationValidator) validateCandidates(ctx context.Context, candidates ...*Candidate) ([]*Candidate, error) {
+// refreshAndFilterCandidates returns the subset of candidates that are still valid with fresh state, (e.g. new pods), which is necessary because pods may
+// have changed if simulations took a few minutes. It then filters out candidates that are no longer disruptable, were nominated, or would violate node disruption budgets.
+func (c *ConsolidationValidator) refreshAndFilterCandidates(ctx context.Context, candidates ...*Candidate) ([]*Candidate, error) {
 	// GracefulDisruptionClass is hardcoded here because ValidateCandidates is only used for consolidation disruption. All consolidation disruption is graceful disruption.
-	validatedCandidates, err := GetCandidates(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, c.filter, GracefulDisruptionClass, c.queue)
+	allCandidates, err := GetCandidates(ctx, c.cluster, c.kubeClient, c.recorder, c.clock, c.cloudProvider, c.filter, GracefulDisruptionClass, c.queue)
 	if err != nil {
 		return nil, fmt.Errorf("constructing validation candidates, %w", err)
 	}
-	validatedCandidates = mapCandidates(candidates, validatedCandidates)
-	// If we filtered out any candidates, return nil as some NodeClaims in the consolidation decision have changed.
-	if len(validatedCandidates) != len(candidates) {
-		FailedValidationsTotal.Add(float64(len(candidates)), map[string]string{ConsolidationTypeLabel: c.validationType})
-		return nil, NewValidationError(fmt.Errorf("%d candidates are no longer valid", len(candidates)-len(validatedCandidates)))
+	// Of the original candidates, find refreshed candidate nodes that still exist and still pass filters (e.g. have pods that can be disrupted)
+	refreshedValidCandidates := mapCandidates(candidates, allCandidates)
+	if len(refreshedValidCandidates) != len(candidates) {
+		FailedValidationsTotal.Add(float64(len(candidates)-len(refreshedValidCandidates)), map[string]string{ConsolidationTypeLabel: c.validationType})
 	}
+	if len(refreshedValidCandidates) == 0 {
+		return nil, nil
+	}
+
+	// Reorder candidates to preserve the original priority ordering
+	refreshedByName := map[string]*Candidate{}
+	for _, fc := range refreshedValidCandidates {
+		refreshedByName[fc.Name()] = fc
+	}
+	var ordered []*Candidate
+	for _, c := range candidates {
+		if fc, ok := refreshedByName[c.Name()]; ok {
+			ordered = append(ordered, fc)
+		}
+	}
+
 	disruptionBudgetMapping, err := BuildDisruptionBudgetMapping(ctx, c.cluster, c.clock, c.kubeClient, c.cloudProvider, c.recorder, c.reason)
 	if err != nil {
 		return nil, fmt.Errorf("building disruption budgets, %w", err)
 	}
-	// Return nil if any candidate meets either of the following conditions:
-	//  a. A pod was nominated to the candidate
-	//  b. Disrupting the candidate would violate node disruption budgets
-	for _, vc := range validatedCandidates {
+
+	// Remove candidates that 1) are nominated to have a pod scheduled on it or 2) would violdate the disruption budget
+	var valid []*Candidate
+	for _, vc := range ordered {
 		if c.cluster.IsNodeNominated(vc.ProviderID()) {
-			FailedValidationsTotal.Add(float64(len(candidates)), map[string]string{ConsolidationTypeLabel: c.validationType})
-			return nil, NewValidationError(fmt.Errorf("a candidate was nominated during validation"))
+			FailedValidationsTotal.Inc(map[string]string{ConsolidationTypeLabel: c.validationType})
+			continue
 		}
 		if disruptionBudgetMapping[vc.NodePool.Name] == 0 {
-			FailedValidationsTotal.Add(float64(len(candidates)), map[string]string{ConsolidationTypeLabel: c.validationType})
-			return nil, NewValidationError(fmt.Errorf("a candidate can no longer be disrupted without violating budgets"))
+			FailedValidationsTotal.Inc(map[string]string{ConsolidationTypeLabel: c.validationType})
+			continue
 		}
 		disruptionBudgetMapping[vc.NodePool.Name]--
+		valid = append(valid, vc)
 	}
-	return validatedCandidates, nil
+	return valid, nil
 }
 
-// ValidateCommand validates a command for a Method
-func (v *validation) validateCommand(ctx context.Context, cmd Command, candidates []*Candidate) error {
+// validateCommand re-simulates scheduling for the given candidates and validates that the result
+// is consistent with the original command's decision. Returns the fresh simulation results on success.
+func (v *validation) validateCommand(ctx context.Context, cmd Command, candidates []*Candidate) (pscheduling.Results, error) {
 	// None of the chosen candidate are valid for execution, so retry
 	if len(candidates) == 0 {
-		return NewValidationError(fmt.Errorf("no candidates"))
+		return pscheduling.Results{}, NewValidationError(fmt.Errorf("no candidates"))
 	}
 	results, err := SimulateScheduling(ctx, v.kubeClient, v.cluster, v.provisioner, nil, cmd.TargetZone, candidates...)
 	if err != nil {
-		return fmt.Errorf("simluating scheduling, %w", err)
+		return pscheduling.Results{}, fmt.Errorf("simluating scheduling, %w", err)
 	}
 	if !results.AllNonPendingPodsScheduled() {
-		return NewValidationError(errors.New(results.NonPendingPodSchedulingErrors()))
+		return pscheduling.Results{}, NewValidationError(errors.New(results.NonPendingPodSchedulingErrors()))
 	}
 
 	// We want to ensure that the re-simulated scheduling using the current cluster state produces the same result.
@@ -271,22 +308,22 @@ func (v *validation) validateCommand(ctx context.Context, cmd Command, candidate
 	if len(results.NewNodeClaims) == 0 {
 		if len(cmd.Replacements) == 0 {
 			// scheduling produced zero new NodeClaims and we weren't expecting any, so this is valid.
-			return nil
+			return results, nil
 		}
 		// if it produced no new NodeClaims, but we were expecting one we should re-simulate as there is likely a better
 		// consolidation option now
-		return NewValidationError(fmt.Errorf("scheduling simulation produced new results"))
+		return pscheduling.Results{}, NewValidationError(fmt.Errorf("scheduling simulation produced new results"))
 	}
 
 	// we need more than one replacement node which is never valid currently (all of our node replacement is m->1, never m->n)
 	if len(results.NewNodeClaims) > 1 {
-		return NewValidationError(fmt.Errorf("scheduling simulation produced new results"))
+		return pscheduling.Results{}, NewValidationError(fmt.Errorf("scheduling simulation produced new results"))
 	}
 
 	// we now know that scheduling simulation wants to create one new node
 	if len(cmd.Replacements) == 0 {
 		// but we weren't expecting any new NodeClaims, so this is invalid
-		return NewValidationError(fmt.Errorf("scheduling simulation produced new results"))
+		return pscheduling.Results{}, NewValidationError(fmt.Errorf("scheduling simulation produced new results"))
 	}
 
 	// We know that the scheduling simulation wants to create a new node and that the command we are verifying wants
@@ -301,11 +338,11 @@ func (v *validation) validateCommand(ctx context.Context, cmd Command, candidate
 	// now says that we need to launch a 4xlarge. It's still launching the correct number of NodeClaims, but it's just
 	// as expensive or possibly more so we shouldn't validate.
 	if !instanceTypesAreSubset(cmd.Replacements[0].InstanceTypeOptions, results.NewNodeClaims[0].InstanceTypeOptions) {
-		return NewValidationError(fmt.Errorf("scheduling simulation produced new results"))
+		return pscheduling.Results{}, NewValidationError(fmt.Errorf("scheduling simulation produced new results"))
 	}
 
 	// Now we know:
 	// - current scheduling simulation says to create a new node with types T = {T_0, T_1, ..., T_n}
 	// - our lifecycle command says to create a node with types {U_0, U_1, ..., U_n} where U is a subset of T
-	return nil
+	return results, nil
 }
