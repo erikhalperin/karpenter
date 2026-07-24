@@ -51,6 +51,10 @@ const MinInstanceTypesForSpotToSpotConsolidation = 15
 
 // consolidation is the base consolidation controller that provides common functionality used across the different
 // consolidation methods.
+type utilizationWeights struct {
+	cpuWeight, memWeight float64
+}
+
 type consolidation struct {
 	// Consolidation needs to be aware of the queue for validation
 	queue                  *Queue
@@ -61,6 +65,7 @@ type consolidation struct {
 	cloudProvider          cloudprovider.CloudProvider
 	recorder               events.Recorder
 	lastConsolidationState time.Time
+	weights                *utilizationWeights
 }
 
 func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner,
@@ -73,6 +78,7 @@ func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient cli
 		provisioner:   provisioner,
 		cloudProvider: cloudProvider,
 		recorder:      recorder,
+		weights:       &utilizationWeights{},
 	}
 }
 
@@ -126,12 +132,50 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 	return cn.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
 }
 
-// sortCandidates sorts candidates by disruption cost (where the lowest disruption cost is first) and returns the result
+// sortCandidates sorts/buckets nodes in three ways:
+// 1) Globally, bucket nodes into 2: nodes that have pods with >0 priority (important system pods like dns),
+// and nodes that don't
+// 2) Within each of those two buckets, sort pods by weighted utilization, where the weights are
+// derived from cluster-wide resource pressure
+// 3) Put all prioritized nodepool candidates in the front, maintaining the existing ordering
 func (c *consolidation) sortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
 	sort.Slice(candidates, func(i int, j int) bool {
-		return candidates[i].DisruptionCost < candidates[j].DisruptionCost
+		return candidateLess(candidates[i], candidates[j], c.weights.cpuWeight, c.weights.memWeight)
 	})
 	return prioritizePrefixes(ctx, candidates)
+}
+
+func candidateLess(a, b *Candidate, cpuWeight, memWeight float64) bool {
+	aPriority := hasPositivePriorityPod(a)
+	bPriority := hasPositivePriorityPod(b)
+	if aPriority != bPriority {
+		return !aPriority
+	}
+	return weightedUtilization(a, cpuWeight, memWeight) < weightedUtilization(b, cpuWeight, memWeight)
+}
+
+func hasPositivePriorityPod(c *Candidate) bool {
+	for _, p := range c.reschedulablePods {
+		if p.Spec.Priority != nil && *p.Spec.Priority > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// weightedUtilization computes a score by taking the weighted average of its memory
+// and cpu utilization. The weighted average comes from total cluster utilization
+func weightedUtilization(c *Candidate, cpuWeight, memWeight float64) float64 {
+	alloc := c.Allocatable()
+	req := c.PodRequests()
+	cpuAlloc := alloc.Cpu().AsApproximateFloat64()
+	memAlloc := alloc.Memory().AsApproximateFloat64()
+	if cpuAlloc == 0 || memAlloc == 0 {
+		return 1.0
+	}
+	cpuUtil := req.Cpu().AsApproximateFloat64() / cpuAlloc
+	memUtil := req.Memory().AsApproximateFloat64() / memAlloc
+	return cpuWeight*cpuUtil + memWeight*memUtil
 }
 
 func hasPrioritizedPrefix(prefixes []string, c *Candidate) bool {
