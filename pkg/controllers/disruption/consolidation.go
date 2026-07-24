@@ -95,10 +95,16 @@ func (c *consolidation) markConsolidated() {
 // ShouldDisrupt is a predicate used to filter candidates
 func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 	for _, p := range cn.reschedulablePods {
+		// Nodes with a pod in the overprovisioning namespace can't get consolidated because it means they have a single giant pod
 		if p.Namespace == "overprovisioning" {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, "Node has overprovisioning pod")...)
 			return false
 		}
+	}
+	// Single-GPU nodes can only run one GPU pod so they can't get consolidated
+	if cn.Labels()["karpenter.k8s.aws/instance-gpu-count"] == "1" {
+		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, "Single-GPU node cannot be consolidated")...)
+		return false
 	}
 	// We need the following to know what the price of the instance for price comparison. If one of these doesn't exist, we can't
 	// compute consolidation decisions for this candidate.
