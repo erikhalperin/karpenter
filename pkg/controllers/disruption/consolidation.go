@@ -101,11 +101,7 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 			return false
 		}
 	}
-	// Single-GPU nodes can only run one GPU pod so they can't get consolidated
-	if cn.Labels()["karpenter.k8s.aws/instance-gpu-count"] == "1" {
-		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, "Single-GPU node cannot be consolidated")...)
-		return false
-	}
+
 	// We need the following to know what the price of the instance for price comparison. If one of these doesn't exist, we can't
 	// compute consolidation decisions for this candidate.
 	// 1. Instance Type
