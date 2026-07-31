@@ -103,6 +103,7 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 			return false
 		}
 	}
+
 	// We need the following to know what the price of the instance for price comparison. If one of these doesn't exist, we can't
 	// compute consolidation decisions for this candidate.
 	// 1. Instance Type
