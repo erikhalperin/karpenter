@@ -32,6 +32,8 @@ import (
 
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
 
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
+
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
 	disruptionevents "sigs.k8s.io/karpenter/pkg/controllers/disruption/events"
@@ -128,6 +130,14 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 	if cn.NodePool.Spec.Disruption.ConsolidationPolicy != v1.ConsolidationPolicyWhenEmptyOrUnderutilized {
 		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has non-empty consolidation disabled", cn.NodePool.Name))...)
 		return false
+	}
+	if threshold, ok := podutils.ConsolidationThreshold(cn.reschedulablePods); ok {
+		util := weightedUtilization(cn, c.weights.cpuWeight, c.weights.memWeight)
+		if util >= threshold {
+			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim,
+				fmt.Sprintf("Node utilization %.1f%% is above consolidation threshold %.1f%%", util*100, threshold*100))...)
+			return false
+		}
 	}
 	// return true if consolidatable
 	return cn.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
