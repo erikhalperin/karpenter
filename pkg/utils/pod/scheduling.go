@@ -17,8 +17,6 @@ limitations under the License.
 package pod
 
 import (
-	"math"
-	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -191,24 +189,6 @@ func HasDoNotDisrupt(pod *corev1.Pod) bool {
 	return pod.Annotations[v1.DoNotDisruptAnnotationKey] == "true"
 }
 
-// ConsolidationThreshold returns the minimum consolidation threshold across all pods as a fraction (0.0-1.0).
-// A pod's threshold is set via the karpenter.sh/consolidation-threshold annotation as a percentage (e.g. "30").
-func ConsolidationThreshold(pods []*corev1.Pod) (float64, bool) {
-	minThreshold := math.MaxFloat64
-	found := false
-	for _, p := range pods {
-		if p.Annotations == nil {
-			continue
-		}
-		if v, ok := p.Annotations[v1.ConsolidationThresholdAnnotationKey]; ok {
-			if t, err := strconv.ParseFloat(v, 64); err == nil {
-				found = true
-				minThreshold = math.Min(minThreshold, t/100.0)
-			}
-		}
-	}
-	return minThreshold, found
-}
 
 // ToleratesDisruptedNoScheduleTaint returns true if the pod tolerates karpenter.sh/disruption:NoSchedule taint
 func ToleratesDisruptedNoScheduleTaint(pod *corev1.Pod) bool {
