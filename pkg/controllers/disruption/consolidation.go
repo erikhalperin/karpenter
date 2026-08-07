@@ -20,7 +20,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/awslabs/operatorpkg/serrors"
@@ -50,6 +53,10 @@ const MinInstanceTypesForSpotToSpotConsolidation = 15
 
 // consolidation is the base consolidation controller that provides common functionality used across the different
 // consolidation methods.
+type utilizationWeights struct {
+	cpuWeight, memWeight float64
+}
+
 type consolidation struct {
 	// Consolidation needs to be aware of the queue for validation
 	queue                  *Queue
@@ -60,6 +67,7 @@ type consolidation struct {
 	cloudProvider          cloudprovider.CloudProvider
 	recorder               events.Recorder
 	lastConsolidationState time.Time
+	weights                *utilizationWeights
 }
 
 func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient client.Client, provisioner *provisioning.Provisioner,
@@ -72,6 +80,7 @@ func MakeConsolidation(clock clock.Clock, cluster *state.Cluster, kubeClient cli
 		provisioner:   provisioner,
 		cloudProvider: cloudProvider,
 		recorder:      recorder,
+		weights:       &utilizationWeights{},
 	}
 }
 
@@ -86,7 +95,15 @@ func (c *consolidation) markConsolidated() {
 }
 
 // ShouldDisrupt is a predicate used to filter candidates
-func (c *consolidation) ShouldDisrupt(_ context.Context, cn *Candidate) bool {
+func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
+	for _, p := range cn.reschedulablePods {
+		// Nodes with a pod in the overprovisioning namespace can't get consolidated because it means they have a single giant pod
+		if p.Namespace == "overprovisioning" {
+			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, "Node has overprovisioning pod")...)
+			return false
+		}
+	}
+
 	// We need the following to know what the price of the instance for price comparison. If one of these doesn't exist, we can't
 	// compute consolidation decisions for this candidate.
 	// 1. Instance Type
@@ -115,16 +132,119 @@ func (c *consolidation) ShouldDisrupt(_ context.Context, cn *Candidate) bool {
 		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has non-empty consolidation disabled", cn.NodePool.Name))...)
 		return false
 	}
+	if threshold, ok := consolidationThreshold(cn.reschedulablePods); ok {
+		util := weightedUtilization(cn, c.weights.cpuWeight, c.weights.memWeight)
+		if util >= threshold {
+			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim,
+				fmt.Sprintf("Node utilization %.1f%% is above consolidation threshold %.1f%%", util*100, threshold*100))...)
+			return false
+		}
+	}
 	// return true if consolidatable
 	return cn.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
 }
 
-// sortCandidates sorts candidates by disruption cost (where the lowest disruption cost is first) and returns the result
-func (c *consolidation) sortCandidates(candidates []*Candidate) []*Candidate {
+// sortCandidates sorts/buckets nodes in three ways:
+// 1) Globally, bucket nodes into 2: nodes that have pods with >0 priority (important system pods like dns),
+// and nodes that don't
+// 2) Within each of those two buckets, sort pods by weighted utilization, where the weights are
+// derived from cluster-wide resource pressure
+// 3) Put all prioritized nodepool candidates in the front, maintaining the existing ordering
+func (c *consolidation) sortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
 	sort.Slice(candidates, func(i int, j int) bool {
-		return candidates[i].DisruptionCost < candidates[j].DisruptionCost
+		return candidateLess(candidates[i], candidates[j], c.weights.cpuWeight, c.weights.memWeight)
 	})
-	return candidates
+	return prioritizePrefixes(ctx, candidates)
+}
+
+func candidateLess(a, b *Candidate, cpuWeight, memWeight float64) bool {
+	aPriority := hasPositivePriorityPod(a)
+	bPriority := hasPositivePriorityPod(b)
+	if aPriority != bPriority {
+		return !aPriority
+	}
+	return weightedUtilization(a, cpuWeight, memWeight) < weightedUtilization(b, cpuWeight, memWeight)
+}
+
+func hasPositivePriorityPod(c *Candidate) bool {
+	for _, p := range c.reschedulablePods {
+		if p.Spec.Priority != nil && *p.Spec.Priority > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// weightedUtilization computes a score by taking the weighted average of its memory
+// and cpu utilization. The weighted average comes from total cluster utilization
+func weightedUtilization(c *Candidate, cpuWeight, memWeight float64) float64 {
+	alloc := c.Allocatable()
+	req := c.PodRequests()
+	cpuAlloc := alloc.Cpu().AsApproximateFloat64()
+	memAlloc := alloc.Memory().AsApproximateFloat64()
+	if cpuAlloc == 0 || memAlloc == 0 {
+		return 1.0
+	}
+	cpuUtil := req.Cpu().AsApproximateFloat64() / cpuAlloc
+	memUtil := req.Memory().AsApproximateFloat64() / memAlloc
+	return cpuWeight*cpuUtil + memWeight*memUtil
+}
+
+// consolidationThreshold returns the minimum consolidation threshold across all pods as a fraction between 0 and 1
+func consolidationThreshold(pods []*corev1.Pod) (float64, bool) {
+	minThreshold := math.MaxFloat64
+	found := false
+	for _, p := range pods {
+		if p.Annotations == nil {
+			continue
+		}
+		if v, ok := p.Annotations[v1.ConsolidationThresholdAnnotationKey]; ok {
+			if t, err := strconv.ParseFloat(v, 64); err == nil {
+				found = true
+				minThreshold = math.Min(minThreshold, t/100.0)
+			}
+		}
+	}
+	return minThreshold, found
+}
+
+func hasPrioritizedPrefix(prefixes []string, c *Candidate) bool {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(c.NodePool.Name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePrefixes(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var result []string
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			result = append(result, s)
+		}
+	}
+	return result
+}
+
+func prioritizePrefixes(ctx context.Context, candidates []*Candidate) []*Candidate {
+	prefixes := parsePrefixes(options.FromContext(ctx).PrioritizedNodePoolPrefixes)
+	if len(prefixes) == 0 {
+		return candidates
+	}
+	var front, back []*Candidate
+	for _, c := range candidates {
+		if hasPrioritizedPrefix(prefixes, c) {
+			front = append(front, c)
+		} else {
+			back = append(back, c)
+		}
+	}
+	return append(front, back...)
 }
 
 func candidateDetails(candidates []*Candidate) []map[string]interface{} {

@@ -57,6 +57,7 @@ type Controller struct {
 	clock         clock.Clock
 	cloudProvider cloudprovider.CloudProvider
 	methods       []Method
+	weights       *utilizationWeights
 	mu            sync.Mutex
 	lastRun       map[string]time.Time
 }
@@ -77,6 +78,7 @@ func NewController(clk clock.Clock, kubeClient client.Client, provisioner *provi
 		provisioner:   provisioner,
 		recorder:      recorder,
 		cloudProvider: cp,
+		weights:       c.weights,
 		lastRun:       map[string]time.Time{},
 		methods: []Method{
 			// Delete any empty NodeClaims as there is zero cost in terms of disruption.
@@ -96,6 +98,34 @@ func (c *Controller) Register(_ context.Context, m manager.Manager) error {
 		Named("disruption").
 		WatchesRawSource(singleton.Source()).
 		Complete(singleton.AsReconciler(c))
+}
+
+func (c *Controller) computeUtilizationWeights() {
+	var totalCPUAlloc, totalCPUReq, totalMemAlloc, totalMemReq float64
+	c.cluster.ForEachNode(func(n *state.StateNode) bool {
+		alloc := n.Allocatable()
+		req := n.PodRequests()
+		totalCPUAlloc += alloc.Cpu().AsApproximateFloat64()
+		totalCPUReq += req.Cpu().AsApproximateFloat64()
+		totalMemAlloc += alloc.Memory().AsApproximateFloat64()
+		totalMemReq += req.Memory().AsApproximateFloat64()
+		return true
+	})
+	var cpuUtil, memUtil float64
+	if totalCPUAlloc > 0 {
+		cpuUtil = totalCPUReq / totalCPUAlloc
+	}
+	if totalMemAlloc > 0 {
+		memUtil = totalMemReq / totalMemAlloc
+	}
+	total := cpuUtil + memUtil
+	if total == 0 {
+		c.weights.cpuWeight = 0.5
+		c.weights.memWeight = 0.5
+		return
+	}
+	c.weights.cpuWeight = cpuUtil / total
+	c.weights.memWeight = memUtil / total
 }
 
 func (c *Controller) Reconcile(ctx context.Context) (reconcile.Result, error) {
@@ -135,6 +165,8 @@ func (c *Controller) Reconcile(ctx context.Context) (reconcile.Result, error) {
 		}
 		return reconcile.Result{}, serrors.Wrap(fmt.Errorf("removing condition from nodeclaims, %w", err), "condition", v1.ConditionTypeDisruptionReason)
 	}
+
+	c.computeUtilizationWeights()
 
 	// Attempt different disruption methods. We'll only let one method perform an action
 	for _, m := range c.methods {

@@ -103,9 +103,9 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 		if cmd.Decision() == NoOpDecision {
 			continue
 		}
-		if _, err = s.Validate(ctx, cmd, consolidationTTL); err != nil {
+		if cmd, err = s.Validate(ctx, cmd, consolidationTTL); err != nil {
 			if IsValidationError(err) {
-				log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info("abandoning single-node consolidation attempt due to pod churn, command is no longer valid")
+				log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info(fmt.Sprintf("abandoning single-node consolidation attempt due to pod churn, command is no longer valid: %s", err))
 				return Command{}, nil
 			}
 			return Command{}, fmt.Errorf("validating consolidation, %w", err)
@@ -137,16 +137,22 @@ func (s *SingleNodeConsolidation) ConsolidationType() string {
 	return SingleNodeConsolidationType
 }
 
-// sortCandidates interweaves candidates from different nodepools and prioritizes nodepools
-// that timed out in previous runs
+// SortCandidates sort/buckets nodes in four ways:
+// 1) Globally, bucket nodes into 2: nodes that have pods with >0 priority (important system pods like dns),
+// and nodes that don't
+// 2) Within each of those two buckets, sort pods by weighted utilization, where the weights are
+// derived from cluster-wide resource pressure
+// 3) Group by nodepool, and interleave candidates from each nodepool. This can partially break
+// utilization sorting from above, where we could have e.g. [{nodepool A, 5%}, {nodepool B, 90%},
+// {nodepool A, 7%}. It also prioritizes nodepools that timed out in previous runs
+// 4) Put all prioritized nodepool candidates in the front, maintaining the existing ordering
 func (s *SingleNodeConsolidation) SortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
-
-	// First sort by disruption cost as the base ordering
 	sort.Slice(candidates, func(i int, j int) bool {
-		return candidates[i].DisruptionCost < candidates[j].DisruptionCost
+		return candidateLess(candidates[i], candidates[j], s.weights.cpuWeight, s.weights.memWeight)
 	})
 
-	return s.shuffleCandidates(ctx, lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
+	shuffled := s.shuffleCandidates(ctx, lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
+	return prioritizePrefixes(ctx, shuffled)
 }
 
 func (s *SingleNodeConsolidation) shuffleCandidates(ctx context.Context, nodePoolCandidates map[string][]*Candidate) []*Candidate {
