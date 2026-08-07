@@ -20,9 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +31,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"sigs.k8s.io/karpenter/pkg/utils/pretty"
+
+	podutils "sigs.k8s.io/karpenter/pkg/utils/pod"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
 	"sigs.k8s.io/karpenter/pkg/cloudprovider"
@@ -131,7 +131,7 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has non-empty consolidation disabled", cn.NodePool.Name))...)
 		return false
 	}
-	if threshold, ok := consolidationThreshold(cn.reschedulablePods); ok {
+	if threshold, ok := podutils.ConsolidationThreshold(cn.reschedulablePods); ok {
 		util := weightedUtilization(cn, c.weights.cpuWeight, c.weights.memWeight)
 		if util >= threshold {
 			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim,
@@ -187,24 +187,6 @@ func weightedUtilization(c *Candidate, cpuWeight, memWeight float64) float64 {
 	cpuUtil := req.Cpu().AsApproximateFloat64() / cpuAlloc
 	memUtil := req.Memory().AsApproximateFloat64() / memAlloc
 	return cpuWeight*cpuUtil + memWeight*memUtil
-}
-
-// consolidationThreshold returns the minimum consolidation threshold across all pods as a fraction between 0 and 1
-func consolidationThreshold(pods []*corev1.Pod) (float64, bool) {
-	minThreshold := math.MaxFloat64
-	found := false
-	for _, p := range pods {
-		if p.Annotations == nil {
-			continue
-		}
-		if v, ok := p.Annotations[v1.ConsolidationThresholdAnnotationKey]; ok {
-			if t, err := strconv.ParseFloat(v, 64); err == nil {
-				found = true
-				minThreshold = math.Min(minThreshold, t/100.0)
-			}
-		}
-	}
-	return minThreshold, found
 }
 
 func hasPrioritizedPrefix(prefixes []string, c *Candidate) bool {
