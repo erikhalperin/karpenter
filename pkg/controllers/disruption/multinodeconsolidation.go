@@ -65,9 +65,9 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 	}
 
 	allNodePoolNames := lo.Keys(disruptionBudgetMapping)
-	categoryMap := buildCategoryGroups(ctx, disruptableCandidates, allNodePoolNames)
-	if categoryMap != nil {
-		cmd, hadCandidates, err := m.categoryConsolidation(ctx, disruptableCandidates, disruptionBudgetMapping, categoryMap)
+	nodepoolGroup := buildNodepoolGroups(ctx, disruptableCandidates, allNodePoolNames)
+	if nodepoolGroup != nil {
+		cmd, hadCandidates, err := m.consolidateByGroup(ctx, disruptableCandidates, disruptionBudgetMapping, nodepoolGroup)
 		if err != nil {
 			return Command{}, err
 		}
@@ -77,7 +77,7 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 		return cmd, nil
 	}
 
-	// No categories configured, run consolidation on all candidates together
+	// Only consider a maximum batch of NodeClaims to save on computation.
 	maxParallel := lo.Clamp(len(disruptableCandidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
 	cmd, err := m.firstNConsolidationOption(ctx, disruptableCandidates, maxParallel, nil, "", nil)
 	if err != nil {
@@ -129,7 +129,7 @@ func (m *MultiNodeConsolidation) enforceBudgets(ctx context.Context, cmd Command
 
 	log.FromContext(ctx).Info(fmt.Sprintf("trimmed multi-node consolidation from %d to %d candidates due to disruption budgets", len(cmd.Candidates), len(trimmed)))
 
-	newCmd, err := m.computeConsolidation(ctx, nil, cmd.CategoryNodePools, cmd.Category, trimmed...)
+	newCmd, err := m.computeConsolidation(ctx, nil, cmd.Nodepools, cmd.Group, trimmed...)
 	if err != nil {
 		return Command{}, true, err
 	}
@@ -145,7 +145,7 @@ func (m *MultiNodeConsolidation) enforceBudgets(ctx context.Context, cmd Command
 // firstNConsolidationOption looks at the first N NodeClaims to determine if they can all be consolidated at once.  The
 // NodeClaims are sorted by increasing disruption order which correlates to likelihood of being able to consolidate the node
 // nolint:gocyclo
-func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int, categoryNodePools sets.Set[string], categoryName string, schedCtx *pscheduling.SchedulerContext) (Command, error) {
+func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int, nodepools sets.Set[string], groupName string, schedCtx *pscheduling.SchedulerContext) (Command, error) {
 	// we always operate on at least two NodeClaims at once, for single NodeClaims standard consolidation will find all solutions
 	if len(candidates) < 2 {
 		return Command{}, nil
@@ -172,7 +172,7 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		candidatesToConsolidate := candidates[0 : mid+1]
 
 		// Pass the timeout context to ensure sub-operations can be canceled
-		cmd, err := m.computeConsolidation(timeoutCtx, schedCtx, categoryNodePools, categoryName, candidatesToConsolidate...)
+		cmd, err := m.computeConsolidation(timeoutCtx, schedCtx, nodepools, groupName, candidatesToConsolidate...)
 		// context deadline exceeded will return to the top of the loop and either return nothing or the last saved command
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -208,14 +208,14 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	return lastSavedCommand, nil
 }
 
-func (m *MultiNodeConsolidation) categoryConsolidation(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int, categoryMap map[string]*nodePoolCategory) (Command, bool, error) {
-	catCounts := make(map[string]int, len(categoryMap))
-	for catName, cat := range categoryMap {
-		catCounts[catName] = len(cat.Candidates)
+func (m *MultiNodeConsolidation) consolidateByGroup(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int, nodepoolGroups map[string]*nodepoolGroup) (Command, bool, error) {
+	groupCounts := make(map[string]int, len(nodepoolGroups))
+	for name, group := range nodepoolGroups {
+		groupCounts[name] = len(group.Candidates)
 	}
-	log.FromContext(ctx).Info("category consolidation: starting", "candidates", catCounts)
+	log.FromContext(ctx).Info("group consolidation: starting", "candidates", groupCounts)
 	if log.FromContext(ctx).V(1).Enabled() {
-		log.FromContext(ctx).V(1).Info("category consolidation:", "candidateDetails", candidateDetails(candidates))
+		log.FromContext(ctx).V(1).Info("group consolidation:", "candidateDetails", candidateDetails(candidates))
 	}
 
 	schedCtx, err := m.provisioner.ResolveSchedulerContext(ctx)
@@ -223,17 +223,17 @@ func (m *MultiNodeConsolidation) categoryConsolidation(ctx context.Context, cand
 		return Command{}, false, fmt.Errorf("resolving scheduler context, %w", err)
 	}
 
-	// Compute per-category consolidation in parallel
+	// Compute per-group consolidation in parallel
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var catCommands []Command
-	errs := make(chan error, len(categoryMap))
-	for catName, cat := range categoryMap {
+	var groupCommands []Command
+	errs := make(chan error, len(nodepoolGroups))
+	for groupName, group := range nodepoolGroups {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			maxParallel := lo.Clamp(len(cat.Candidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
-			cmd, err := m.firstNConsolidationOption(ctx, cat.Candidates, maxParallel, cat.NodePools, catName, schedCtx)
+			maxParallel := lo.Clamp(len(group.Candidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
+			cmd, err := m.firstNConsolidationOption(ctx, group.Candidates, maxParallel, group.NodePools, groupName, schedCtx)
 			if err != nil {
 				errs <- err
 				return
@@ -242,9 +242,9 @@ func (m *MultiNodeConsolidation) categoryConsolidation(ctx context.Context, cand
 				return
 			}
 			mu.Lock()
-			catCommands = append(catCommands, cmd)
+			groupCommands = append(groupCommands, cmd)
 			mu.Unlock()
-			log.FromContext(ctx).Info(fmt.Sprintf("category consolidation: %s computed", catName), "candidates-to-disrupt", len(cmd.Candidates))
+			log.FromContext(ctx).Info(fmt.Sprintf("group consolidation: %s computed", groupName), "candidates-to-disrupt", len(cmd.Candidates))
 		}()
 	}
 	wg.Wait()
@@ -257,23 +257,23 @@ func (m *MultiNodeConsolidation) categoryConsolidation(ctx context.Context, cand
 		return Command{}, false, err
 	}
 
-	if len(catCommands) == 0 {
-		log.FromContext(ctx).Info("category consolidation: found no candidates to disrupt")
+	if len(groupCommands) == 0 {
+		log.FromContext(ctx).Info("group consolidation: found no candidates to disrupt")
 		return Command{}, false, nil
 	}
 
 	var validatedCommands []Command
-	errs = make(chan error, len(catCommands))
-	for _, catCmd := range catCommands {
+	errs = make(chan error, len(groupCommands))
+	for _, groupCommand := range groupCommands {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Categories are disjoint sets of nodepools, so disruption budgets can be enforced independently
+			// Because NodePools are limited to a single group, we can calculate the disruption budget independently per group
 			budgetCopy := make(map[string]int, len(disruptionBudgetMapping))
 			for k, v := range disruptionBudgetMapping {
 				budgetCopy[k] = v
 			}
-			budgeted, _, budgetErr := m.enforceBudgets(ctx, catCmd, budgetCopy)
+			budgeted, _, budgetErr := m.enforceBudgets(ctx, groupCommand, budgetCopy)
 			if budgetErr != nil {
 				errs <- budgetErr
 				return
@@ -284,7 +284,7 @@ func (m *MultiNodeConsolidation) categoryConsolidation(ctx context.Context, cand
 			validated, err := m.Validate(ctx, budgeted, consolidationTTL)
 			if err != nil {
 				if IsValidationError(err) {
-					log.FromContext(ctx).Info(fmt.Sprintf("category consolidation: %s failed validation: %s", catCmd.Category, err))
+					log.FromContext(ctx).Info(fmt.Sprintf("group consolidation: %s failed validation: %s", groupCommand.Group, err))
 					return
 				}
 				errs <- err
@@ -306,23 +306,23 @@ func (m *MultiNodeConsolidation) categoryConsolidation(ctx context.Context, cand
 	}
 
 	if len(validatedCommands) == 0 {
-		log.FromContext(ctx).Info("category consolidation: all categories failed validation")
+		log.FromContext(ctx).Info("group consolidation: all groups failed validation")
 		return Command{}, true, nil
 	}
 
 	// Combine validated commands
 	combined := Command{Method: m}
-	validatedCategories := make([]string, 0, len(validatedCommands))
+	validatedGroups := make([]string, 0, len(validatedCommands))
 	for _, cmd := range validatedCommands {
 		combined.Candidates = append(combined.Candidates, cmd.Candidates...)
 		combined.Replacements = append(combined.Replacements, cmd.Replacements...)
 		combined.Results.NewNodeClaims = append(combined.Results.NewNodeClaims, cmd.Results.NewNodeClaims...)
 		combined.Results.ExistingNodes = append(combined.Results.ExistingNodes, cmd.Results.ExistingNodes...)
-		validatedCategories = append(validatedCategories, cmd.Category)
+		validatedGroups = append(validatedGroups, cmd.Group)
 	}
 
-	log.FromContext(ctx).Info(fmt.Sprintf("category consolidation: combined %d categories", len(validatedCommands)),
-		"categories", validatedCategories,
+	log.FromContext(ctx).Info(fmt.Sprintf("group consolidation: combined %d groups", len(validatedCommands)),
+		"groups", validatedGroups,
 		"candidates-to-disrupt", len(combined.Candidates),
 		"replacements", len(combined.Replacements))
 

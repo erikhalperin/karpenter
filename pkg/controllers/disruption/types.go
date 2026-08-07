@@ -141,11 +141,11 @@ type Command struct {
 	CreationTimestamp time.Time
 	ID                uuid.UUID
 
-	Results            scheduling.Results
-	Candidates         []*Candidate
-	Replacements       []*Replacement
-	Category           string
-	CategoryNodePools  sets.Set[string]
+	Results      scheduling.Results
+	Candidates   []*Candidate
+	Replacements []*Replacement
+	Group        string
+	Nodepools    sets.Set[string]
 }
 
 type Decision string

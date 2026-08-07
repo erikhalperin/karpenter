@@ -229,7 +229,7 @@ func parsePrefixes(raw string) []string {
 			result = append(result, s)
 		}
 	}
-	// Sort longest-first so more specific prefixes match before shorter ones
+	// Sort longest first so more specific prefixes match
 	sort.Slice(result, func(i, j int) bool {
 		return len(result[i]) > len(result[j])
 	})
@@ -274,70 +274,63 @@ func candidateDetails(candidates []*Candidate) []map[string]interface{} {
 	return details
 }
 
-const uncategorizedCategory = "uncategorized"
+const uncategorizedGroup = "uncategorized"
 
-type nodePoolCategory struct {
+type nodepoolGroup struct {
 	NodePools  sets.Set[string]
 	Candidates []*Candidate
 }
 
-// nodePoolCategoryName returns the category name for a given nodepool name based on prefix matching.
-func nodePoolCategoryName(nodePoolName string, prefixes []string) string {
+// nodepoolGroupName returns the group name for a given node or nodepool,
+// e.g. gpu-us-east-1a -> gpu
+func nodepoolGroupName(nodePoolName string, prefixes []string) string {
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(nodePoolName, prefix) {
 			return prefix
 		}
 	}
-	return uncategorizedCategory
+	return uncategorizedGroup
 }
 
-// buildCategoryGroups groups candidates into categories and builds the full NodePools set for each
-// category by scanning allNodePoolNames (typically from disruptionBudgetMapping keys).
-// This ensures SimulateScheduling sees all nodepools in a category, not just those with candidates.
-// Returns nil if no categories are configured.
-func buildCategoryGroups(ctx context.Context, candidates []*Candidate, allNodePoolNames []string) map[string]*nodePoolCategory {
-	prefixes := parsePrefixes(options.FromContext(ctx).ConsolidationNodePoolCategories)
+// buildNodepoolGroups, given a list of candidates and all NodePools, will generate a map of group -> nodepoolGroup
+// Returns nil if no groups
+func buildNodepoolGroups(ctx context.Context, candidates []*Candidate, allNodePoolNames []string) map[string]*nodepoolGroup {
+	prefixes := parsePrefixes(options.FromContext(ctx).ConsolidationNodePoolGroups)
 	if len(prefixes) == 0 {
 		return nil
 	}
+	prefixes = append(prefixes, uncategorizedGroup)
 
-	categories := map[string]*nodePoolCategory{}
-
-	// Build the full NodePools set from ALL known nodepools, not just candidates
-	for _, npName := range allNodePoolNames {
-		catName := nodePoolCategoryName(npName, prefixes)
-		cat, ok := categories[catName]
-		if !ok {
-			cat = &nodePoolCategory{
-				NodePools: sets.New[string](),
-			}
-			categories[catName] = cat
-		}
-		cat.NodePools.Insert(npName)
+	groups := map[string]*nodepoolGroup{}
+	for _, prefix := range prefixes {
+		groups[prefix] = &nodepoolGroup{NodePools: sets.New[string]()}
 	}
 
-	// Group candidates into their categories
+	for _, nodepoolName := range allNodePoolNames {
+		groups[nodepoolGroupName(nodepoolName, prefixes)].NodePools.Insert(nodepoolName)
+	}
+
 	for _, c := range candidates {
-		catName := nodePoolCategoryName(c.NodePool.Name, prefixes)
-		categories[catName].Candidates = append(categories[catName].Candidates, c)
+		groupName := nodepoolGroupName(c.NodePool.Name, prefixes)
+		groups[groupName].Candidates = append(groups[groupName].Candidates, c)
 	}
 
-	// Remove categories with no candidates
-	for catName, cat := range categories {
-		if len(cat.Candidates) == 0 {
-			delete(categories, catName)
+	// Remove groups with no candidates
+	for name, group := range groups {
+		if len(group.Candidates) == 0 {
+			delete(groups, name)
 		}
 	}
 
-	return categories
+	return groups
 }
 
 // computeConsolidation computes a consolidation action to take
 //
 // nolint:gocyclo
-func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *pscheduling.SchedulerContext, categoryNodePools sets.Set[string], categoryName string, candidates ...*Candidate) (Command, error) {
+func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *pscheduling.SchedulerContext, nodepools sets.Set[string], groupName string, candidates ...*Candidate) (Command, error) {
 	// Run scheduling simulation to compute consolidation option
-	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, schedCtx, categoryNodePools, candidates...)
+	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, schedCtx, nodepools, candidates...)
 	if err != nil {
 		// if a candidate node is now deleting, just retry
 		if errors.Is(err, errCandidateDeleting) {
@@ -358,10 +351,10 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 	// were we able to schedule all the pods on the inflight candidates?
 	if len(results.NewNodeClaims) == 0 {
 		return Command{
-			Candidates:        candidates,
-			Results:           results,
-			Category:          categoryName,
-			CategoryNodePools: categoryNodePools,
+			Candidates: candidates,
+			Results:    results,
+			Group:      groupName,
+			Nodepools:  nodepools,
 		}, nil
 	}
 
@@ -393,7 +386,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 
 	if allExistingAreSpot &&
 		results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot) {
-		return c.computeSpotToSpotConsolidation(ctx, categoryNodePools, categoryName, candidates, results, candidatePrice)
+		return c.computeSpotToSpotConsolidation(ctx, nodepools, groupName, candidates, results, candidatePrice)
 	}
 
 	// filterByPrice returns the instanceTypes that are lower priced than the current candidate and any error that indicates the input couldn't be filtered.
@@ -426,11 +419,11 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 	}
 
 	return Command{
-		Candidates:        candidates,
-		Replacements:      replacementsFromNodeClaims(results.NewNodeClaims...),
-		Results:           results,
-		Category:          categoryName,
-		CategoryNodePools: categoryNodePools,
+		Candidates:   candidates,
+		Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
+		Results:      results,
+		Group:        groupName,
+		Nodepools:    nodepools,
 	}, nil
 }
 
@@ -439,7 +432,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 //  2. For single-node consolidation:
 //     a. There are at least 15 cheapest instance type replacement options to consolidate.
 //     b. The current candidate is NOT part of the first 15 cheapest instance types inorder to avoid repeated consolidation.
-func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, categoryNodePools sets.Set[string], categoryName string, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
+func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, nodepools sets.Set[string], groupName string, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
 
 	// Spot consolidation is turned off.
 	if !options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation {
@@ -474,11 +467,11 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, cate
 	// We don't have any requirement to check the remaining instance type flexibility, so exit early in this case.
 	if len(candidates) > 1 {
 		return Command{
-			Candidates:        candidates,
-			Replacements:      replacementsFromNodeClaims(results.NewNodeClaims...),
-			Results:           results,
-			Category:          categoryName,
-			CategoryNodePools: categoryNodePools,
+			Candidates:   candidates,
+			Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
+			Results:      results,
+			Group:        groupName,
+			Nodepools:    nodepools,
 		}, nil
 	}
 
@@ -511,11 +504,11 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, cate
 	}
 
 	return Command{
-		Candidates:        candidates,
-		Replacements:      replacementsFromNodeClaims(results.NewNodeClaims...),
-		Results:           results,
-		Category:          categoryName,
-		CategoryNodePools: categoryNodePools,
+		Candidates:   candidates,
+		Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
+		Results:      results,
+		Group:        groupName,
+		Nodepools:    nodepools,
 	}, nil
 }
 

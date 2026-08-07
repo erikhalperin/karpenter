@@ -49,7 +49,7 @@ var errCandidateDeleting = fmt.Errorf("candidate is deleting")
 
 //nolint:gocyclo
 func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner,
-	schedCtx *scheduling.SchedulerContext, categoryNodePools sets.Set[string], candidates ...*Candidate,
+	schedCtx *scheduling.SchedulerContext, nodepools sets.Set[string], candidates ...*Candidate,
 ) (scheduling.Results, error) {
 	candidateNames := sets.NewString(lo.Map(candidates, func(t *Candidate, i int) string { return t.Name() })...)
 	nodes := cluster.Nodes()
@@ -58,7 +58,7 @@ func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *
 		if candidateNames.Has(n.Name()) {
 			return false
 		}
-		if len(categoryNodePools) > 0 && !categoryNodePools.Has(n.Labels()[v1.NodePoolLabelKey]) {
+		if len(nodepools) > 0 && !nodepools.Has(n.Labels()[v1.NodePoolLabelKey]) {
 			return false
 		}
 		return true

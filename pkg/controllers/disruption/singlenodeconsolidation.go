@@ -58,9 +58,9 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 	candidates = s.SortCandidates(ctx, candidates)
 
 	allNodePoolNames := lo.Keys(disruptionBudgetMapping)
-	categoryMap := buildCategoryGroups(ctx, candidates, allNodePoolNames)
-	if categoryMap != nil {
-		return s.categorySingleNodeConsolidation(ctx, disruptionBudgetMapping, categoryMap)
+	nodepoolGroup := buildNodepoolGroups(ctx, candidates, allNodePoolNames)
+	if nodepoolGroup != nil {
+		return s.consolidateByGroup(ctx, disruptionBudgetMapping, nodepoolGroup)
 	}
 
 	cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, candidates, disruptionBudgetMapping, nil, "")
@@ -84,7 +84,7 @@ type singleNodeResult struct {
 // It does not modify any shared state — callers are responsible for updating PreviouslyUnseenNodePools
 // and calling markConsolidated based on the returned values.
 // nolint:gocyclo
-func (s *SingleNodeConsolidation) computeSingleNodeCommand(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int, categoryNodePools sets.Set[string], categoryName string) (Command, sets.Set[string], bool, error) {
+func (s *SingleNodeConsolidation) computeSingleNodeCommand(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int, nodepools sets.Set[string], groupName string) (Command, sets.Set[string], bool, error) {
 	timeout := s.clock.Now().Add(options.FromContext(ctx).SingleNodeConsolidationTimeout)
 	constrainedByBudgets := false
 
@@ -113,7 +113,7 @@ func (s *SingleNodeConsolidation) computeSingleNodeCommand(ctx context.Context, 
 			continue
 		}
 
-		cmd, err := s.computeConsolidation(ctx, schedCtx, categoryNodePools, categoryName, candidate)
+		cmd, err := s.computeConsolidation(ctx, schedCtx, nodepools, groupName, candidate)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "failed computing consolidation")
 			continue
@@ -134,23 +134,23 @@ func (s *SingleNodeConsolidation) computeSingleNodeCommand(ctx context.Context, 
 	return Command{}, unseenNodePools, constrainedByBudgets, nil
 }
 
-func (s *SingleNodeConsolidation) categorySingleNodeConsolidation(ctx context.Context, disruptionBudgetMapping map[string]int, categoryMap map[string]*nodePoolCategory) (Command, error) {
-	catCounts := make(map[string]int, len(categoryMap))
-	for catName, cat := range categoryMap {
-		catCounts[catName] = len(cat.Candidates)
+func (s *SingleNodeConsolidation) consolidateByGroup(ctx context.Context, disruptionBudgetMapping map[string]int, nodepoolGroups map[string]*nodepoolGroup) (Command, error) {
+	groupCounts := make(map[string]int, len(nodepoolGroups))
+	for name, group := range nodepoolGroups {
+		groupCounts[name] = len(group.Candidates)
 	}
-	log.FromContext(ctx).Info("single-node category consolidation: starting", "candidates", catCounts)
+	log.FromContext(ctx).Info("single-node group consolidation: starting", "candidates", groupCounts)
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var results []singleNodeResult
-	errs := make(chan error, len(categoryMap))
-	for catName, cat := range categoryMap {
+	errs := make(chan error, len(nodepoolGroups))
+	for groupName, group := range nodepoolGroups {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sorted := s.SortCandidates(ctx, cat.Candidates)
-			cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, sorted, disruptionBudgetMapping, cat.NodePools, catName)
+			sorted := s.SortCandidates(ctx, group.Candidates)
+			cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, sorted, disruptionBudgetMapping, group.NodePools, groupName)
 			if err != nil {
 				errs <- err
 				return
@@ -163,7 +163,7 @@ func (s *SingleNodeConsolidation) categorySingleNodeConsolidation(ctx context.Co
 			})
 			mu.Unlock()
 			if cmd.Decision() != NoOpDecision {
-				log.FromContext(ctx).Info(fmt.Sprintf("single-node category consolidation: %s found candidate", catName))
+				log.FromContext(ctx).Info(fmt.Sprintf("single-node group consolidation: %s found candidate", groupName))
 			}
 		}()
 	}
@@ -180,28 +180,28 @@ func (s *SingleNodeConsolidation) categorySingleNodeConsolidation(ctx context.Co
 	// Merge unseen nodepools and constrained flags from all goroutines
 	anyConstrained := false
 	mergedUnseen := sets.New[string]()
-	var catCommands []Command
+	var groupCommands []Command
 	for _, r := range results {
 		mergedUnseen = mergedUnseen.Union(r.unseenNodePools)
 		if r.constrainedByBudgets {
 			anyConstrained = true
 		}
 		if r.cmd.Decision() != NoOpDecision {
-			catCommands = append(catCommands, r.cmd)
+			groupCommands = append(groupCommands, r.cmd)
 		}
 	}
 	s.PreviouslyUnseenNodePools = mergedUnseen
 
-	if len(catCommands) == 0 {
+	if len(groupCommands) == 0 {
 		if !anyConstrained {
 			s.markConsolidated()
 		}
 		return Command{}, nil
 	}
 
-	// Combine all category commands
+	// Combine all group commands
 	combined := Command{Method: s}
-	for _, cmd := range catCommands {
+	for _, cmd := range groupCommands {
 		combined.Candidates = append(combined.Candidates, cmd.Candidates...)
 		combined.Replacements = append(combined.Replacements, cmd.Replacements...)
 		combined.Results.NewNodeClaims = append(combined.Results.NewNodeClaims, cmd.Results.NewNodeClaims...)
