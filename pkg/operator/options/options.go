@@ -91,7 +91,6 @@ type Options struct {
 	FeatureGates                        FeatureGates
 	ConsolidationNodePoolGroups         string
 	MultiNodeConsolidationMaxCandidates int
-	PrioritizedNodePoolPrefixes         string
 }
 
 type FlagSet struct {
@@ -138,7 +137,6 @@ func (o *Options) AddFlags(fs *FlagSet) {
 	fs.StringVar(&o.FeatureGates.inputStr, "feature-gates", env.WithDefaultString("FEATURE_GATES", "NodeRepair=false,ReservedCapacity=true,SpotToSpotConsolidation=false"), "Optional features can be enabled / disabled using feature gates. Current options are: NodeRepair, ReservedCapacity, and SpotToSpotConsolidation.")
 	fs.StringVar(&o.ConsolidationNodePoolGroups, "consolidation-nodepool-groups", env.WithDefaultString("CONSOLIDATION_NODEPOOL_GROUPS", ""), "Comma-separated list of NodePool name prefixes that define consolidation groups. Each prefix groups matching NodePools into a group that is consolidated in parallel. Unmatched NodePools go into a single uncategorized group.")
 	fs.IntVar(&o.MultiNodeConsolidationMaxCandidates, "multi-node-consolidation-max-candidates", env.WithDefaultInt("MULTI_NODE_CONSOLIDATION_MAX_CANDIDATES", 100), "Maximum number of candidates to consider per multi-node consolidation batch.")
-	fs.StringVar(&o.PrioritizedNodePoolPrefixes, "prioritized-nodepool-prefixes", env.WithDefaultString("PRIORITIZED_NODEPOOL_PREFIXES", ""), "Comma-separated list of NodePool name prefixes to prioritize during single and multi node consolidation.")
 }
 
 func (o *Options) Parse(fs *FlagSet, args ...string) error {

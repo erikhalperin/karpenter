@@ -134,17 +134,16 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 	return cn.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
 }
 
-// sortCandidates sorts/buckets nodes in three ways:
+// sortCandidates sorts/buckets nodes in two ways:
 // 1) Globally, bucket nodes into 2: nodes that have pods with >0 priority (important system pods like dns),
 // and nodes that don't
 // 2) Within each of those two buckets, sort pods by weighted utilization, where the weights are
 // derived from cluster-wide resource pressure
-// 3) Put all prioritized nodepool candidates in the front, maintaining the existing ordering
 func (c *consolidation) sortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
 	sort.Slice(candidates, func(i int, j int) bool {
 		return candidateLess(candidates[i], candidates[j], c.weights.cpuWeight, c.weights.memWeight)
 	})
-	return prioritizePrefixes(ctx, candidates)
+	return candidates
 }
 
 func candidateLess(a, b *Candidate, cpuWeight, memWeight float64) bool {
@@ -180,15 +179,6 @@ func weightedUtilization(c *Candidate, cpuWeight, memWeight float64) float64 {
 	return cpuWeight*cpuUtil + memWeight*memUtil
 }
 
-func hasPrioritizedPrefix(prefixes []string, c *Candidate) bool {
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(c.NodePool.Name, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 func parsePrefixes(raw string) []string {
 	if raw == "" {
 		return nil
@@ -205,22 +195,6 @@ func parsePrefixes(raw string) []string {
 		return len(result[i]) > len(result[j])
 	})
 	return result
-}
-
-func prioritizePrefixes(ctx context.Context, candidates []*Candidate) []*Candidate {
-	prefixes := parsePrefixes(options.FromContext(ctx).PrioritizedNodePoolPrefixes)
-	if len(prefixes) == 0 {
-		return candidates
-	}
-	var front, back []*Candidate
-	for _, c := range candidates {
-		if hasPrioritizedPrefix(prefixes, c) {
-			front = append(front, c)
-		} else {
-			back = append(back, c)
-		}
-	}
-	return append(front, back...)
 }
 
 func candidateDetails(candidates []*Candidate) []map[string]interface{} {

@@ -232,7 +232,7 @@ func (s *SingleNodeConsolidation) ConsolidationType() string {
 	return SingleNodeConsolidationType
 }
 
-// SortCandidates sort/buckets nodes in four ways:
+// SortCandidates sort/buckets nodes in three ways:
 // 1) Globally, bucket nodes into 2: nodes that have pods with >0 priority (important system pods like dns),
 // and nodes that don't
 // 2) Within each of those two buckets, sort pods by weighted utilization, where the weights are
@@ -240,14 +240,12 @@ func (s *SingleNodeConsolidation) ConsolidationType() string {
 // 3) Group by nodepool, and interleave candidates from each nodepool. This can partially break
 // utilization sorting from above, where we could have e.g. [{nodepool A, 5%}, {nodepool B, 90%},
 // {nodepool A, 7%}. It also prioritizes nodepools that timed out in previous runs
-// 4) Put all prioritized nodepool candidates in the front, maintaining the existing ordering
 func (s *SingleNodeConsolidation) SortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
 	sort.Slice(candidates, func(i int, j int) bool {
 		return candidateLess(candidates[i], candidates[j], s.weights.cpuWeight, s.weights.memWeight)
 	})
 
-	shuffled := s.shuffleCandidates(ctx, lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
-	return prioritizePrefixes(ctx, shuffled)
+	return s.shuffleCandidates(ctx, lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
 }
 
 func (s *SingleNodeConsolidation) shuffleCandidates(ctx context.Context, nodePoolCandidates map[string][]*Candidate) []*Candidate {
