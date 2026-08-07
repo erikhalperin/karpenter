@@ -264,7 +264,7 @@ func nodepoolGroupName(nodePoolName string, prefixes []string) string {
 }
 
 // buildNodepoolGroups, given a list of candidates and all NodePools, will generate a map of group -> nodepoolGroup
-// Returns nil if no groups
+// Returns nil if no groups, which will mean look at everything
 func buildNodepoolGroups(ctx context.Context, candidates []*Candidate, allNodePoolNames []string) map[string]*nodepoolGroup {
 	prefixes := parsePrefixes(options.FromContext(ctx).ConsolidationNodePoolGroups)
 	if len(prefixes) == 0 {
@@ -291,6 +291,10 @@ func buildNodepoolGroups(ctx context.Context, candidates []*Candidate, allNodePo
 		if len(group.Candidates) == 0 {
 			delete(groups, name)
 		}
+	}
+
+	if len(groups) <= 1 {
+		return nil
 	}
 
 	return groups

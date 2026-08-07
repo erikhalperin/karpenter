@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "sigs.k8s.io/karpenter/pkg/apis/v1"
+	pscheduling "sigs.k8s.io/karpenter/pkg/controllers/provisioning/scheduling"
 	"sigs.k8s.io/karpenter/pkg/operator/options"
 )
 
@@ -63,7 +64,7 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 		return s.consolidateByGroup(ctx, disruptionBudgetMapping, nodepoolGroup)
 	}
 
-	cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, candidates, disruptionBudgetMapping, nil, "")
+	cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, candidates, disruptionBudgetMapping, nil, "", nil)
 	if err != nil {
 		return Command{}, err
 	}
@@ -84,15 +85,18 @@ type singleNodeResult struct {
 // It does not modify any shared state — callers are responsible for updating PreviouslyUnseenNodePools
 // and calling markConsolidated based on the returned values.
 // nolint:gocyclo
-func (s *SingleNodeConsolidation) computeSingleNodeCommand(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int, nodepools sets.Set[string], groupName string) (Command, sets.Set[string], bool, error) {
+func (s *SingleNodeConsolidation) computeSingleNodeCommand(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int, nodepools sets.Set[string], groupName string, schedCtx *pscheduling.SchedulerContext) (Command, sets.Set[string], bool, error) {
 	timeout := s.clock.Now().Add(options.FromContext(ctx).SingleNodeConsolidationTimeout)
 	constrainedByBudgets := false
 
 	unseenNodePools := sets.New(lo.Map(candidates, func(c *Candidate, _ int) string { return c.NodePool.Name })...)
 
-	schedCtx, err := s.provisioner.ResolveSchedulerContext(ctx)
-	if err != nil {
-		return Command{}, unseenNodePools, false, fmt.Errorf("resolving scheduler context, %w", err)
+	if schedCtx == nil {
+		var err error
+		schedCtx, err = s.provisioner.ResolveSchedulerContext(ctx)
+		if err != nil {
+			return Command{}, unseenNodePools, false, fmt.Errorf("resolving scheduler context, %w", err)
+		}
 	}
 
 	for i, candidate := range candidates {
@@ -141,6 +145,11 @@ func (s *SingleNodeConsolidation) consolidateByGroup(ctx context.Context, disrup
 	}
 	log.FromContext(ctx).Info("single-node group consolidation: starting", "candidates", groupCounts)
 
+	schedCtx, err := s.provisioner.ResolveSchedulerContext(ctx)
+	if err != nil {
+		return Command{}, fmt.Errorf("resolving scheduler context, %w", err)
+	}
+
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var results []singleNodeResult
@@ -150,7 +159,7 @@ func (s *SingleNodeConsolidation) consolidateByGroup(ctx context.Context, disrup
 		go func() {
 			defer wg.Done()
 			sorted := s.SortCandidates(ctx, group.Candidates)
-			cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, sorted, disruptionBudgetMapping, group.NodePools, groupName)
+			cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, sorted, disruptionBudgetMapping, group.NodePools, groupName, schedCtx)
 			if err != nil {
 				errs <- err
 				return
