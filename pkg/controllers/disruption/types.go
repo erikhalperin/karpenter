@@ -25,6 +25,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -140,10 +141,11 @@ type Command struct {
 	CreationTimestamp time.Time
 	ID                uuid.UUID
 
-	Results      scheduling.Results
-	Candidates   []*Candidate
-	Replacements []*Replacement
-	TargetZone   string
+	Results            scheduling.Results
+	Candidates         []*Candidate
+	Replacements       []*Replacement
+	Category           string
+	CategoryNodePools  sets.Set[string]
 }
 
 type Decision string

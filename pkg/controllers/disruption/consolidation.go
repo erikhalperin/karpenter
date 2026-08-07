@@ -29,6 +29,7 @@ import (
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -228,6 +229,10 @@ func parsePrefixes(raw string) []string {
 			result = append(result, s)
 		}
 	}
+	// Sort longest-first so more specific prefixes match before shorter ones
+	sort.Slice(result, func(i, j int) bool {
+		return len(result[i]) > len(result[j])
+	})
 	return result
 }
 
@@ -269,12 +274,70 @@ func candidateDetails(candidates []*Candidate) []map[string]interface{} {
 	return details
 }
 
+const uncategorizedCategory = "uncategorized"
+
+type nodePoolCategory struct {
+	NodePools  sets.Set[string]
+	Candidates []*Candidate
+}
+
+// nodePoolCategoryName returns the category name for a given nodepool name based on prefix matching.
+func nodePoolCategoryName(nodePoolName string, prefixes []string) string {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(nodePoolName, prefix) {
+			return prefix
+		}
+	}
+	return uncategorizedCategory
+}
+
+// buildCategoryGroups groups candidates into categories and builds the full NodePools set for each
+// category by scanning allNodePoolNames (typically from disruptionBudgetMapping keys).
+// This ensures SimulateScheduling sees all nodepools in a category, not just those with candidates.
+// Returns nil if no categories are configured.
+func buildCategoryGroups(ctx context.Context, candidates []*Candidate, allNodePoolNames []string) map[string]*nodePoolCategory {
+	prefixes := parsePrefixes(options.FromContext(ctx).ConsolidationNodePoolCategories)
+	if len(prefixes) == 0 {
+		return nil
+	}
+
+	categories := map[string]*nodePoolCategory{}
+
+	// Build the full NodePools set from ALL known nodepools, not just candidates
+	for _, npName := range allNodePoolNames {
+		catName := nodePoolCategoryName(npName, prefixes)
+		cat, ok := categories[catName]
+		if !ok {
+			cat = &nodePoolCategory{
+				NodePools: sets.New[string](),
+			}
+			categories[catName] = cat
+		}
+		cat.NodePools.Insert(npName)
+	}
+
+	// Group candidates into their categories
+	for _, c := range candidates {
+		catName := nodePoolCategoryName(c.NodePool.Name, prefixes)
+		categories[catName].Candidates = append(categories[catName].Candidates, c)
+	}
+
+	// Remove categories with no candidates
+	for catName, cat := range categories {
+		if len(cat.Candidates) == 0 {
+			delete(categories, catName)
+		}
+	}
+
+	return categories
+}
+
 // computeConsolidation computes a consolidation action to take
 //
 // nolint:gocyclo
-func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *pscheduling.SchedulerContext, targetZone string, candidates ...*Candidate) (Command, error) {
+func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *pscheduling.SchedulerContext, categoryNodePools sets.Set[string], categoryName string, candidates ...*Candidate) (Command, error) {
 	// Run scheduling simulation to compute consolidation option
-	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, schedCtx, targetZone, candidates...)
+	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, schedCtx, categoryNodePools, candidates...)
 	if err != nil {
 		// if a candidate node is now deleting, just retry
 		if errors.Is(err, errCandidateDeleting) {
@@ -295,9 +358,10 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 	// were we able to schedule all the pods on the inflight candidates?
 	if len(results.NewNodeClaims) == 0 {
 		return Command{
-			Candidates: candidates,
-			Results:    results,
-			TargetZone: targetZone,
+			Candidates:        candidates,
+			Results:           results,
+			Category:          categoryName,
+			CategoryNodePools: categoryNodePools,
 		}, nil
 	}
 
@@ -329,7 +393,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 
 	if allExistingAreSpot &&
 		results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot) {
-		return c.computeSpotToSpotConsolidation(ctx, targetZone, candidates, results, candidatePrice)
+		return c.computeSpotToSpotConsolidation(ctx, categoryNodePools, categoryName, candidates, results, candidatePrice)
 	}
 
 	// filterByPrice returns the instanceTypes that are lower priced than the current candidate and any error that indicates the input couldn't be filtered.
@@ -362,10 +426,11 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 	}
 
 	return Command{
-		Candidates:   candidates,
-		Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
-		Results:      results,
-		TargetZone:   targetZone,
+		Candidates:        candidates,
+		Replacements:      replacementsFromNodeClaims(results.NewNodeClaims...),
+		Results:           results,
+		Category:          categoryName,
+		CategoryNodePools: categoryNodePools,
 	}, nil
 }
 
@@ -374,7 +439,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 //  2. For single-node consolidation:
 //     a. There are at least 15 cheapest instance type replacement options to consolidate.
 //     b. The current candidate is NOT part of the first 15 cheapest instance types inorder to avoid repeated consolidation.
-func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, targetZone string, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
+func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, categoryNodePools sets.Set[string], categoryName string, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
 
 	// Spot consolidation is turned off.
 	if !options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation {
@@ -409,10 +474,11 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, targ
 	// We don't have any requirement to check the remaining instance type flexibility, so exit early in this case.
 	if len(candidates) > 1 {
 		return Command{
-			Candidates:   candidates,
-			Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
-			Results:      results,
-			TargetZone:   targetZone,
+			Candidates:        candidates,
+			Replacements:      replacementsFromNodeClaims(results.NewNodeClaims...),
+			Results:           results,
+			Category:          categoryName,
+			CategoryNodePools: categoryNodePools,
 		}, nil
 	}
 
@@ -445,10 +511,11 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, targ
 	}
 
 	return Command{
-		Candidates:   candidates,
-		Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
-		Results:      results,
-		TargetZone:   targetZone,
+		Candidates:        candidates,
+		Replacements:      replacementsFromNodeClaims(results.NewNodeClaims...),
+		Results:           results,
+		Category:          categoryName,
+		CategoryNodePools: categoryNodePools,
 	}, nil
 }
 

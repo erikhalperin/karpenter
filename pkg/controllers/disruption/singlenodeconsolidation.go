@@ -18,9 +18,11 @@ package disruption
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/samber/lo"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -55,7 +57,34 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 	}
 	candidates = s.SortCandidates(ctx, candidates)
 
-	// Set a timeout
+	allNodePoolNames := lo.Keys(disruptionBudgetMapping)
+	categoryMap := buildCategoryGroups(ctx, candidates, allNodePoolNames)
+	if categoryMap != nil {
+		return s.categorySingleNodeConsolidation(ctx, disruptionBudgetMapping, categoryMap)
+	}
+
+	cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, candidates, disruptionBudgetMapping, nil, "")
+	if err != nil {
+		return Command{}, err
+	}
+	if !constrained && cmd.Decision() == NoOpDecision {
+		s.markConsolidated()
+	}
+	s.PreviouslyUnseenNodePools = unseen
+	return cmd, nil
+}
+
+type singleNodeResult struct {
+	cmd                  Command
+	unseenNodePools      sets.Set[string]
+	constrainedByBudgets bool
+}
+
+// computeSingleNodeCommand is the core single-node consolidation loop for a set of candidates.
+// It does not modify any shared state — callers are responsible for updating PreviouslyUnseenNodePools
+// and calling markConsolidated based on the returned values.
+// nolint:gocyclo
+func (s *SingleNodeConsolidation) computeSingleNodeCommand(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int, categoryNodePools sets.Set[string], categoryName string) (Command, sets.Set[string], bool, error) {
 	timeout := s.clock.Now().Add(options.FromContext(ctx).SingleNodeConsolidationTimeout)
 	constrainedByBudgets := false
 
@@ -63,7 +92,7 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 
 	schedCtx, err := s.provisioner.ResolveSchedulerContext(ctx)
 	if err != nil {
-		return Command{}, fmt.Errorf("resolving scheduler context, %w", err)
+		return Command{}, unseenNodePools, false, fmt.Errorf("resolving scheduler context, %w", err)
 	}
 
 	for i, candidate := range candidates {
@@ -72,30 +101,19 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 			if log.FromContext(ctx).V(1).Enabled() {
 				log.FromContext(ctx).V(1).Info(fmt.Sprintf("abandoning single-node consolidation due to timeout after evaluating %d candidates", i), "candidates", candidateDetails(candidates[:i]))
 			}
-
-			s.PreviouslyUnseenNodePools = unseenNodePools
-
-			return Command{}, nil
+			return Command{}, unseenNodePools, constrainedByBudgets, nil
 		}
-		// Track that we've seen this nodepool
 		unseenNodePools.Delete(candidate.NodePool.Name)
 
-		// If the disruption budget doesn't allow this candidate to be disrupted,
-		// continue to the next candidate. We don't need to decrement any budget
-		// counter since single node consolidation commands can only have one candidate.
 		if disruptionBudgetMapping[candidate.NodePool.Name] == 0 {
 			constrainedByBudgets = true
 			continue
 		}
-		// Filter out empty candidates. If there was an empty node that wasn't consolidated before this, we should
-		// assume that it was due to budgets. If we don't filter out budgets, users who set a budget for `empty`
-		// can find their nodes disrupted here.
 		if len(candidate.reschedulablePods) == 0 {
 			continue
 		}
 
-		// compute a possible consolidation option
-		cmd, err := s.computeConsolidation(ctx, schedCtx, "", candidate)
+		cmd, err := s.computeConsolidation(ctx, schedCtx, categoryNodePools, categoryName, candidate)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "failed computing consolidation")
 			continue
@@ -106,23 +124,91 @@ func (s *SingleNodeConsolidation) ComputeCommand(ctx context.Context, disruption
 		if cmd, err = s.Validate(ctx, cmd, consolidationTTL); err != nil {
 			if IsValidationError(err) {
 				log.FromContext(ctx).V(1).WithValues(cmd.LogValues()...).Info(fmt.Sprintf("abandoning single-node consolidation attempt due to pod churn, command is no longer valid: %s", err))
-				return Command{}, nil
+				return Command{}, unseenNodePools, constrainedByBudgets, nil
 			}
-			return Command{}, fmt.Errorf("validating consolidation, %w", err)
+			return Command{}, unseenNodePools, constrainedByBudgets, fmt.Errorf("validating consolidation, %w", err)
 		}
-		return cmd, nil
+		return cmd, unseenNodePools, constrainedByBudgets, nil
 	}
 
-	if !constrainedByBudgets {
-		// if there are no candidates because of a budget, don't mark
-		// as consolidated, as it's possible it should be consolidatable
-		// the next time we try to disrupt.
-		s.markConsolidated()
+	return Command{}, unseenNodePools, constrainedByBudgets, nil
+}
+
+func (s *SingleNodeConsolidation) categorySingleNodeConsolidation(ctx context.Context, disruptionBudgetMapping map[string]int, categoryMap map[string]*nodePoolCategory) (Command, error) {
+	catCounts := make(map[string]int, len(categoryMap))
+	for catName, cat := range categoryMap {
+		catCounts[catName] = len(cat.Candidates)
+	}
+	log.FromContext(ctx).Info("single-node category consolidation: starting", "candidates", catCounts)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var results []singleNodeResult
+	errs := make(chan error, len(categoryMap))
+	for catName, cat := range categoryMap {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sorted := s.SortCandidates(ctx, cat.Candidates)
+			cmd, unseen, constrained, err := s.computeSingleNodeCommand(ctx, sorted, disruptionBudgetMapping, cat.NodePools, catName)
+			if err != nil {
+				errs <- err
+				return
+			}
+			mu.Lock()
+			results = append(results, singleNodeResult{
+				cmd:                  cmd,
+				unseenNodePools:      unseen,
+				constrainedByBudgets: constrained,
+			})
+			mu.Unlock()
+			if cmd.Decision() != NoOpDecision {
+				log.FromContext(ctx).Info(fmt.Sprintf("single-node category consolidation: %s found candidate", catName))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	var consolidationErrs []error
+	for err := range errs {
+		consolidationErrs = append(consolidationErrs, err)
+	}
+	if err := errors.Join(consolidationErrs...); err != nil {
+		return Command{}, err
 	}
 
-	s.PreviouslyUnseenNodePools = unseenNodePools
+	// Merge unseen nodepools and constrained flags from all goroutines
+	anyConstrained := false
+	mergedUnseen := sets.New[string]()
+	var catCommands []Command
+	for _, r := range results {
+		mergedUnseen = mergedUnseen.Union(r.unseenNodePools)
+		if r.constrainedByBudgets {
+			anyConstrained = true
+		}
+		if r.cmd.Decision() != NoOpDecision {
+			catCommands = append(catCommands, r.cmd)
+		}
+	}
+	s.PreviouslyUnseenNodePools = mergedUnseen
 
-	return Command{}, nil
+	if len(catCommands) == 0 {
+		if !anyConstrained {
+			s.markConsolidated()
+		}
+		return Command{}, nil
+	}
+
+	// Combine all category commands
+	combined := Command{Method: s}
+	for _, cmd := range catCommands {
+		combined.Candidates = append(combined.Candidates, cmd.Candidates...)
+		combined.Replacements = append(combined.Replacements, cmd.Replacements...)
+		combined.Results.NewNodeClaims = append(combined.Results.NewNodeClaims, cmd.Results.NewNodeClaims...)
+		combined.Results.ExistingNodes = append(combined.Results.ExistingNodes, cmd.Results.ExistingNodes...)
+	}
+
+	return combined, nil
 }
 
 func (s *SingleNodeConsolidation) Reason() v1.DisruptionReason {
