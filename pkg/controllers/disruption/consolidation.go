@@ -20,9 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -104,7 +102,6 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 			return false
 		}
 	}
-
 	// We need the following to know what the price of the instance for price comparison. If one of these doesn't exist, we can't
 	// compute consolidation decisions for this candidate.
 	// 1. Instance Type
@@ -132,14 +129,6 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 	if cn.NodePool.Spec.Disruption.ConsolidationPolicy != v1.ConsolidationPolicyWhenEmptyOrUnderutilized {
 		c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim, fmt.Sprintf("NodePool %q has non-empty consolidation disabled", cn.NodePool.Name))...)
 		return false
-	}
-	if threshold, ok := consolidationThreshold(cn.reschedulablePods); ok {
-		util := weightedUtilization(cn, c.weights.cpuWeight, c.weights.memWeight)
-		if util >= threshold {
-			c.recorder.Publish(disruptionevents.Unconsolidatable(cn.Node, cn.NodeClaim,
-				fmt.Sprintf("Node utilization %.1f%% is above consolidation threshold %.1f%%", util*100, threshold*100))...)
-			return false
-		}
 	}
 	// return true if consolidatable
 	return cn.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
@@ -189,24 +178,6 @@ func weightedUtilization(c *Candidate, cpuWeight, memWeight float64) float64 {
 	cpuUtil := req.Cpu().AsApproximateFloat64() / cpuAlloc
 	memUtil := req.Memory().AsApproximateFloat64() / memAlloc
 	return cpuWeight*cpuUtil + memWeight*memUtil
-}
-
-// consolidationThreshold returns the minimum consolidation threshold across all pods as a fraction between 0 and 1
-func consolidationThreshold(pods []*corev1.Pod) (float64, bool) {
-	minThreshold := math.MaxFloat64
-	found := false
-	for _, p := range pods {
-		if p.Annotations == nil {
-			continue
-		}
-		if v, ok := p.Annotations[v1.ConsolidationThresholdAnnotationKey]; ok {
-			if t, err := strconv.ParseFloat(v, 64); err == nil {
-				found = true
-				minThreshold = math.Min(minThreshold, t/100.0)
-			}
-		}
-	}
-	return minThreshold, found
 }
 
 func hasPrioritizedPrefix(prefixes []string, c *Candidate) bool {
