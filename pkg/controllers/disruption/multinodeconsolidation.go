@@ -214,9 +214,6 @@ func (m *MultiNodeConsolidation) consolidateByGroup(ctx context.Context, candida
 		groupCounts[name] = len(group.Candidates)
 	}
 	log.FromContext(ctx).Info("group consolidation: starting", "candidates", groupCounts)
-	if log.FromContext(ctx).V(1).Enabled() {
-		log.FromContext(ctx).V(1).Info("group consolidation:", "candidateDetails", candidateDetails(candidates))
-	}
 
 	schedCtx, err := m.provisioner.ResolveSchedulerContext(ctx)
 	if err != nil {
@@ -233,12 +230,21 @@ func (m *MultiNodeConsolidation) consolidateByGroup(ctx context.Context, candida
 		go func() {
 			defer wg.Done()
 			maxParallel := lo.Clamp(len(group.Candidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
+			if log.FromContext(ctx).V(1).Enabled() {
+				considered := group.Candidates
+				if maxParallel < len(considered) {
+					considered = considered[:maxParallel]
+				}
+				log.FromContext(ctx).V(1).Info(fmt.Sprintf("group consolidation: %s considering %d/%d candidates", groupName, len(considered), len(group.Candidates)),
+					"candidateDetails", candidateDetails(considered))
+			}
 			cmd, err := m.firstNConsolidationOption(ctx, group.Candidates, maxParallel, group.NodePools, groupName, schedCtx)
 			if err != nil {
 				errs <- err
 				return
 			}
 			if cmd.Decision() == NoOpDecision {
+				log.FromContext(ctx).V(1).Info(fmt.Sprintf("group consolidation: %s found no multi-node consolidation option", groupName), "candidates", len(group.Candidates))
 				return
 			}
 			mu.Lock()

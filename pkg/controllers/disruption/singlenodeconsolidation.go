@@ -144,6 +144,9 @@ func (s *SingleNodeConsolidation) consolidateByGroup(ctx context.Context, disrup
 		groupCounts[name] = len(group.Candidates)
 	}
 	log.FromContext(ctx).Info("single-node group consolidation: starting", "candidates", groupCounts)
+	if s.PreviouslyUnseenNodePools.Len() != 0 {
+		log.FromContext(ctx).V(1).Info(fmt.Sprintf("prioritizing nodepools that have not yet been considered due to timeouts in previous runs: %s", strings.Join(s.PreviouslyUnseenNodePools.UnsortedList(), ", ")))
+	}
 
 	schedCtx, err := s.provisioner.ResolveSchedulerContext(ctx)
 	if err != nil {
@@ -172,7 +175,7 @@ func (s *SingleNodeConsolidation) consolidateByGroup(ctx context.Context, disrup
 			})
 			mu.Unlock()
 			if cmd.Decision() != NoOpDecision {
-				log.FromContext(ctx).Info(fmt.Sprintf("single-node group consolidation: %s found candidate", groupName))
+				log.FromContext(ctx).Info(fmt.Sprintf("single-node group consolidation: %s found candidate %s", groupName, cmd.Candidates[0].Name()))
 			}
 		}()
 	}
@@ -245,16 +248,18 @@ func (s *SingleNodeConsolidation) SortCandidates(ctx context.Context, candidates
 		return candidateLess(candidates[i], candidates[j], s.weights.cpuWeight, s.weights.memWeight)
 	})
 
-	return s.shuffleCandidates(ctx, lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
+	return s.shuffleCandidates(lo.GroupBy(candidates, func(c *Candidate) string { return c.NodePool.Name }))
 }
 
-func (s *SingleNodeConsolidation) shuffleCandidates(ctx context.Context, nodePoolCandidates map[string][]*Candidate) []*Candidate {
+func (s *SingleNodeConsolidation) shuffleCandidates(nodePoolCandidates map[string][]*Candidate) []*Candidate {
 	var result []*Candidate
-	// Log any timed out nodepools that we're prioritizing
-	if s.PreviouslyUnseenNodePools.Len() != 0 {
-		log.FromContext(ctx).V(1).Info(fmt.Sprintf("prioritizing nodepools that have not yet been considered due to timeouts in previous runs: %s", strings.Join(s.PreviouslyUnseenNodePools.UnsortedList(), ", ")))
+	// Prioritize unseen nodepools, but only those that have candidates in this batch
+	var sortedNodePools []string
+	for _, np := range s.PreviouslyUnseenNodePools.UnsortedList() {
+		if _, ok := nodePoolCandidates[np]; ok {
+			sortedNodePools = append(sortedNodePools, np)
+		}
 	}
-	sortedNodePools := s.PreviouslyUnseenNodePools.UnsortedList()
 	sortedNodePools = append(sortedNodePools, lo.Filter(lo.Keys(nodePoolCandidates), func(nodePoolName string, _ int) bool {
 		return !s.PreviouslyUnseenNodePools.Has(nodePoolName)
 	})...)
