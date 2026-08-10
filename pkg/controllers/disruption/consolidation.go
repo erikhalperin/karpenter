@@ -219,8 +219,6 @@ func candidateDetails(candidates []*Candidate) []map[string]interface{} {
 	return details
 }
 
-const uncategorizedGroup = "uncategorized"
-
 type nodepoolGroup struct {
 	NodePools  sets.Set[string]
 	Candidates []*Candidate
@@ -234,7 +232,7 @@ func nodepoolGroupName(nodePoolName string, prefixes []string) string {
 			return prefix
 		}
 	}
-	return uncategorizedGroup
+	return ""
 }
 
 // buildNodepoolGroups, given a list of candidates and all NodePools, will generate a map of group -> nodepoolGroup
@@ -244,20 +242,21 @@ func buildNodepoolGroups(ctx context.Context, candidates []*Candidate, allNodePo
 	if len(prefixes) == 0 {
 		return nil
 	}
-	prefixes = append(prefixes, uncategorizedGroup)
-
 	groups := map[string]*nodepoolGroup{}
 	for _, prefix := range prefixes {
 		groups[prefix] = &nodepoolGroup{NodePools: sets.New[string]()}
 	}
 
 	for _, nodepoolName := range allNodePoolNames {
-		groups[nodepoolGroupName(nodepoolName, prefixes)].NodePools.Insert(nodepoolName)
+		if groupName := nodepoolGroupName(nodepoolName, prefixes); groupName != "" {
+			groups[groupName].NodePools.Insert(nodepoolName)
+		}
 	}
 
 	for _, c := range candidates {
-		groupName := nodepoolGroupName(c.NodePool.Name, prefixes)
-		groups[groupName].Candidates = append(groups[groupName].Candidates, c)
+		if groupName := nodepoolGroupName(c.NodePool.Name, prefixes); groupName != "" {
+			groups[groupName].Candidates = append(groups[groupName].Candidates, c)
+		}
 	}
 
 	// Remove groups with no candidates

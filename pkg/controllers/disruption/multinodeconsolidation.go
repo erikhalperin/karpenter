@@ -235,8 +235,12 @@ func (m *MultiNodeConsolidation) consolidateByGroup(ctx context.Context, candida
 				if maxParallel < len(considered) {
 					considered = considered[:maxParallel]
 				}
-				log.FromContext(ctx).V(1).Info(fmt.Sprintf("group consolidation: %s considering %d/%d candidates", groupName, len(considered), len(group.Candidates)),
-					"candidateDetails", candidateDetails(considered))
+				detailCount := len(considered)
+				if detailCount > 10 {
+					detailCount = 10
+				}
+				log.FromContext(ctx).V(1).Info(fmt.Sprintf("group consolidation: %s considering %d/%d candidates (showing first %d)", groupName, len(considered), len(group.Candidates), detailCount),
+					"candidateDetails", candidateDetails(considered[:detailCount]))
 			}
 			cmd, err := m.firstNConsolidationOption(ctx, group.Candidates, maxParallel, group.NodePools, groupName, schedCtx)
 			if err != nil {

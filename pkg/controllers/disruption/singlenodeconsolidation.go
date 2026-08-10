@@ -103,7 +103,11 @@ func (s *SingleNodeConsolidation) computeSingleNodeCommand(ctx context.Context, 
 		if s.clock.Now().After(timeout) {
 			ConsolidationTimeoutsTotal.Inc(map[string]string{ConsolidationTypeLabel: s.ConsolidationType()})
 			if log.FromContext(ctx).V(1).Enabled() {
-				log.FromContext(ctx).V(1).Info(fmt.Sprintf("abandoning single-node consolidation due to timeout after evaluating %d candidates", i), "candidates", candidateDetails(candidates[:i]))
+				detailCount := i
+				if detailCount > 10 {
+					detailCount = 10
+				}
+				log.FromContext(ctx).V(1).Info(fmt.Sprintf("abandoning single-node consolidation due to timeout after evaluating %d candidates (showing first %d)", i, detailCount), "candidates", candidateDetails(candidates[:detailCount]))
 			}
 			return Command{}, unseenNodePools, constrainedByBudgets, nil
 		}
@@ -176,6 +180,8 @@ func (s *SingleNodeConsolidation) consolidateByGroup(ctx context.Context, disrup
 			mu.Unlock()
 			if cmd.Decision() != NoOpDecision {
 				log.FromContext(ctx).Info(fmt.Sprintf("single-node group consolidation: %s found candidate %s", groupName, cmd.Candidates[0].Name()))
+			} else {
+				log.FromContext(ctx).V(1).Info(fmt.Sprintf("single-node group consolidation: %s found no candidate", groupName))
 			}
 		}()
 	}
