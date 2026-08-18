@@ -27,6 +27,7 @@ import (
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -285,6 +286,24 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 			return Command{}, nil
 		}
 		return Command{}, err
+	}
+
+	// Simulations include placement of pending pods, which presents a problem when using nodepool groups, because
+	// we may not know which group a pending pod belongs too until it's placed. Therefore, we still simulate
+	// all pending pods, but we exclude any newly created nodes from the result if those nodes don't belong to the
+	// given nodepool group(s)
+	if len(nodepools) > 0 {
+		displacedPodUIDs := sets.New[types.UID]()
+		for _, c := range candidates {
+			for _, p := range c.reschedulablePods {
+				displacedPodUIDs.Insert(p.UID)
+			}
+		}
+		results.NewNodeClaims = lo.Filter(results.NewNodeClaims, func(nc *pscheduling.NodeClaim, _ int) bool {
+			return lo.SomeBy(nc.Pods, func(p *corev1.Pod) bool {
+				return displacedPodUIDs.Has(p.UID)
+			})
+		})
 	}
 
 	// if not all of the pods were scheduled, we can't do anything
