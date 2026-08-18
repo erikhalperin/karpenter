@@ -318,6 +318,11 @@ func (v *validation) validateCommand(ctx context.Context, cmd Command, candidate
 				return displacedPodUIDs.Has(p.UID)
 			})
 		})
+		for _, node := range results.ExistingNodes {
+			node.Pods = lo.Filter(node.Pods, func(p *corev1.Pod, _ int) bool {
+				return displacedPodUIDs.Has(p.UID)
+			})
+		}
 	}
 
 	// We want to ensure that the re-simulated scheduling using the current cluster state produces the same result.

@@ -267,7 +267,7 @@ func buildNodepoolGroups(ctx context.Context, candidates []*Candidate, allNodePo
 		}
 	}
 
-	if len(groups) <= 1 {
+	if len(groups) == 0 {
 		return nil
 	}
 
@@ -294,8 +294,8 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 	// given nodepool group(s)
 	if len(nodepools) > 0 {
 		displacedPodUIDs := sets.New[types.UID]()
-		for _, c := range candidates {
-			for _, p := range c.reschedulablePods {
+		for _, candidate := range candidates {
+			for _, p := range candidate.reschedulablePods {
 				displacedPodUIDs.Insert(p.UID)
 			}
 		}
@@ -304,6 +304,11 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 				return displacedPodUIDs.Has(p.UID)
 			})
 		})
+		for _, node := range results.ExistingNodes {
+			node.Pods = lo.Filter(node.Pods, func(p *corev1.Pod, _ int) bool {
+				return displacedPodUIDs.Has(p.UID)
+			})
+		}
 	}
 
 	// if not all of the pods were scheduled, we can't do anything
