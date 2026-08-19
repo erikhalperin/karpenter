@@ -291,10 +291,11 @@ func (v *validation) validateCommand(ctx context.Context, cmd Command, candidate
 	if len(candidates) == 0 {
 		return pscheduling.Results{}, NewValidationError(fmt.Errorf("no candidates"))
 	}
-	results, err := SimulateScheduling(ctx, v.kubeClient, v.cluster, v.provisioner, nil, cmd.TargetZone, candidates...)
+	results, err := SimulateScheduling(ctx, v.kubeClient, v.cluster, v.provisioner, nil, cmd.Nodepools, candidates...)
 	if err != nil {
 		return pscheduling.Results{}, fmt.Errorf("simluating scheduling, %w", err)
 	}
+	filterGroupSimulationResults(&results, cmd.Nodepools, candidates)
 	if !results.AllNonPendingPodsScheduled() {
 		return pscheduling.Results{}, NewValidationError(errors.New(results.NonPendingPodSchedulingErrors()))
 	}

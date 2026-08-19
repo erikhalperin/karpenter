@@ -63,23 +63,23 @@ type FeatureGates struct {
 
 // Options contains all CLI flags / env vars for karpenter-core. It adheres to the options.Injectable interface.
 type Options struct {
-	ServiceName             string
-	MetricsPort             int
-	HealthProbePort         int
-	KubeClientQPS           int
-	KubeClientBurst         int
-	EnableProfiling         bool
-	DisableLeaderElection   bool
-	LeaderElectionName      string
-	LeaderElectionNamespace string
-	LeaseDuration           time.Duration
-	RenewDeadline           time.Duration
-	RetryPeriod             time.Duration
-	MemoryLimit             int64
-	CPURequests             int64
-	LogLevel                string
-	LogOutputPaths          string
-	LogErrorOutputPaths     string
+	ServiceName                         string
+	MetricsPort                         int
+	HealthProbePort                     int
+	KubeClientQPS                       int
+	KubeClientBurst                     int
+	EnableProfiling                     bool
+	DisableLeaderElection               bool
+	LeaderElectionName                  string
+	LeaderElectionNamespace             string
+	LeaseDuration                       time.Duration
+	RenewDeadline                       time.Duration
+	RetryPeriod                         time.Duration
+	MemoryLimit                         int64
+	CPURequests                         int64
+	LogLevel                            string
+	LogOutputPaths                      string
+	LogErrorOutputPaths                 string
 	BatchMaxDuration                    time.Duration
 	BatchIdleDuration                   time.Duration
 	SingleNodeConsolidationTimeout      time.Duration
@@ -89,9 +89,8 @@ type Options struct {
 	minValuesPolicyRaw                  string
 	MinValuesPolicy                     MinValuesPolicy
 	FeatureGates                        FeatureGates
-	MultiNodeConsolidationByAZEnabled     bool
-	MultiNodeConsolidationMaxCandidates   int
-	PrioritizedNodePoolPrefixes string
+	ConsolidationNodePoolGroups         string
+	MultiNodeConsolidationMaxCandidates int
 }
 
 type FlagSet struct {
@@ -136,9 +135,8 @@ func (o *Options) AddFlags(fs *FlagSet) {
 	fs.StringVar(&o.preferencePolicyRaw, "preference-policy", env.WithDefaultString("PREFERENCE_POLICY", string(PreferencePolicyRespect)), "How the Karpenter scheduler should treat preferences. Preferences include preferredDuringSchedulingIgnoreDuringExecution node and pod affinities/anti-affinities and ScheduleAnyways topologySpreadConstraints. Can be one of 'Ignore' and 'Respect'")
 	fs.StringVar(&o.minValuesPolicyRaw, "min-values-policy", env.WithDefaultString("MIN_VALUES_POLICY", string(MinValuesPolicyStrict)), "Min values policy for scheduling. Options include 'Strict' for existing behavior where min values are strictly enforced or 'BestEffort' where Karpenter relaxes min values when it isn't satisfied.")
 	fs.StringVar(&o.FeatureGates.inputStr, "feature-gates", env.WithDefaultString("FEATURE_GATES", "NodeRepair=false,ReservedCapacity=true,SpotToSpotConsolidation=false"), "Optional features can be enabled / disabled using feature gates. Current options are: NodeRepair, ReservedCapacity, and SpotToSpotConsolidation.")
-	fs.BoolVarWithEnv(&o.MultiNodeConsolidationByAZEnabled, "multi-node-consolidation-by-az-enabled", "MULTI_NODE_CONSOLIDATION_BY_AZ_ENABLED", false, "When set, multi-node consolidation runs per-AZ simulations in parallel, only looking at a single AZ for disruption and pod placement.")
+	fs.StringVar(&o.ConsolidationNodePoolGroups, "consolidation-nodepool-groups", env.WithDefaultString("CONSOLIDATION_NODEPOOL_GROUPS", ""), "Comma-separated list of NodePool name prefixes that define consolidation groups. Each prefix groups matching NodePools into a group that is consolidated in parallel. Unmatched NodePools aren't consolidated as single or multi nodes.")
 	fs.IntVar(&o.MultiNodeConsolidationMaxCandidates, "multi-node-consolidation-max-candidates", env.WithDefaultInt("MULTI_NODE_CONSOLIDATION_MAX_CANDIDATES", 100), "Maximum number of candidates to consider per multi-node consolidation batch.")
-	fs.StringVar(&o.PrioritizedNodePoolPrefixes, "prioritized-nodepool-prefixes", env.WithDefaultString("PRIORITIZED_NODEPOOL_PREFIXES", ""), "Comma-separated list of NodePool name prefixes to prioritize during single and multi node consolidation.")
 }
 
 func (o *Options) Parse(fs *FlagSet, args ...string) error {

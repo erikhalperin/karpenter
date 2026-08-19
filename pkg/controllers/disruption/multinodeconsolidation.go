@@ -64,8 +64,10 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 		disruptableCandidates = append(disruptableCandidates, candidate)
 	}
 
-	if options.FromContext(ctx).MultiNodeConsolidationByAZEnabled {
-		cmd, hadCandidates, err := m.shardedConsolidation(ctx, disruptableCandidates, disruptionBudgetMapping)
+	allNodePoolNames := lo.Keys(disruptionBudgetMapping)
+	nodepoolGroup := buildNodepoolGroups(ctx, disruptableCandidates, allNodePoolNames)
+	if nodepoolGroup != nil {
+		cmd, hadCandidates, err := m.consolidateByGroup(ctx, disruptableCandidates, disruptionBudgetMapping, nodepoolGroup)
 		if err != nil {
 			return Command{}, err
 		}
@@ -77,7 +79,7 @@ func (m *MultiNodeConsolidation) ComputeCommand(ctx context.Context, disruptionB
 
 	// Only consider a maximum batch of NodeClaims to save on computation.
 	maxParallel := lo.Clamp(len(disruptableCandidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
-	cmd, err := m.firstNConsolidationOption(ctx, disruptableCandidates, maxParallel, "", nil)
+	cmd, err := m.firstNConsolidationOption(ctx, disruptableCandidates, maxParallel, nil, "", nil)
 	if err != nil {
 		return Command{}, err
 	}
@@ -127,7 +129,7 @@ func (m *MultiNodeConsolidation) enforceBudgets(ctx context.Context, cmd Command
 
 	log.FromContext(ctx).Info(fmt.Sprintf("trimmed multi-node consolidation from %d to %d candidates due to disruption budgets", len(cmd.Candidates), len(trimmed)))
 
-	newCmd, err := m.computeConsolidation(ctx, nil, cmd.TargetZone, trimmed...)
+	newCmd, err := m.computeConsolidation(ctx, nil, cmd.Nodepools, cmd.Group, trimmed...)
 	if err != nil {
 		return Command{}, true, err
 	}
@@ -143,7 +145,7 @@ func (m *MultiNodeConsolidation) enforceBudgets(ctx context.Context, cmd Command
 // firstNConsolidationOption looks at the first N NodeClaims to determine if they can all be consolidated at once.  The
 // NodeClaims are sorted by increasing disruption order which correlates to likelihood of being able to consolidate the node
 // nolint:gocyclo
-func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int, targetZone string, schedCtx *pscheduling.SchedulerContext) (Command, error) {
+func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, candidates []*Candidate, max int, nodepools sets.Set[string], groupName string, schedCtx *pscheduling.SchedulerContext) (Command, error) {
 	// we always operate on at least two NodeClaims at once, for single NodeClaims standard consolidation will find all solutions
 	if len(candidates) < 2 {
 		return Command{}, nil
@@ -170,7 +172,7 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 		candidatesToConsolidate := candidates[0 : mid+1]
 
 		// Pass the timeout context to ensure sub-operations can be canceled
-		cmd, err := m.computeConsolidation(timeoutCtx, schedCtx, targetZone, candidatesToConsolidate...)
+		cmd, err := m.computeConsolidation(timeoutCtx, schedCtx, nodepools, groupName, candidatesToConsolidate...)
 		// context deadline exceeded will return to the top of the loop and either return nothing or the last saved command
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -206,47 +208,53 @@ func (m *MultiNodeConsolidation) firstNConsolidationOption(ctx context.Context, 
 	return lastSavedCommand, nil
 }
 
-func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int) (Command, bool, error) {
-	azGroups := map[string][]*Candidate{}
-	for _, candidate := range candidates {
-		azGroups[candidate.zone] = append(azGroups[candidate.zone], candidate)
+func (m *MultiNodeConsolidation) consolidateByGroup(ctx context.Context, candidates []*Candidate, disruptionBudgetMapping map[string]int, nodepoolGroups map[string]*nodepoolGroup) (Command, bool, error) {
+	groupCounts := make(map[string]int, len(nodepoolGroups))
+	for name, group := range nodepoolGroups {
+		groupCounts[name] = len(group.Candidates)
 	}
-	azCounts := make(map[string]int, len(azGroups))
-	for zone, azCandidates := range azGroups {
-		azCounts[zone] = len(azCandidates)
-	}
-	log.FromContext(ctx).Info("sharded consolidation: starting", "candidates", azCounts)
-	if log.FromContext(ctx).V(1).Enabled() {
-		log.FromContext(ctx).V(1).Info("sharded consolidation:", "candidateDetails", candidateDetails(candidates))
-	}
+	log.FromContext(ctx).Info("group consolidation: starting", "candidates", groupCounts)
 
 	schedCtx, err := m.provisioner.ResolveSchedulerContext(ctx)
 	if err != nil {
 		return Command{}, false, fmt.Errorf("resolving scheduler context, %w", err)
 	}
 
-	// Compute per-AZ consolidation in parallel
+	// Compute per-group consolidation in parallel
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	var azCommands []Command
-	errs := make(chan error, len(azGroups))
-	for zone, azCandidates := range azGroups {
+	var groupCommands []Command
+	errs := make(chan error, len(nodepoolGroups))
+	for groupName, group := range nodepoolGroups {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			maxParallel := lo.Clamp(len(azCandidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
-			cmd, err := m.firstNConsolidationOption(ctx, azCandidates, maxParallel, zone, schedCtx)
+			maxParallel := lo.Clamp(len(group.Candidates), 0, options.FromContext(ctx).MultiNodeConsolidationMaxCandidates)
+			if log.FromContext(ctx).V(1).Enabled() {
+				considered := group.Candidates
+				if maxParallel < len(considered) {
+					considered = considered[:maxParallel]
+				}
+				detailCount := len(considered)
+				if detailCount > 10 {
+					detailCount = 10
+				}
+				log.FromContext(ctx).V(1).Info(fmt.Sprintf("group consolidation: %s considering %d/%d candidates (showing first %d)", groupName, len(considered), len(group.Candidates), detailCount),
+					"candidateDetails", candidateDetails(considered[:detailCount]))
+			}
+			cmd, err := m.firstNConsolidationOption(ctx, group.Candidates, maxParallel, group.NodePools, groupName, schedCtx)
 			if err != nil {
 				errs <- err
 				return
 			}
 			if cmd.Decision() == NoOpDecision {
+				log.FromContext(ctx).V(1).Info(fmt.Sprintf("group consolidation: %s found no multi-node consolidation option", groupName), "candidates", len(group.Candidates))
 				return
 			}
 			mu.Lock()
-			azCommands = append(azCommands, cmd)
+			groupCommands = append(groupCommands, cmd)
 			mu.Unlock()
-			log.FromContext(ctx).Info(fmt.Sprintf("sharded consolidation: %s computed", zone), "candidates-to-disrupt", len(cmd.Candidates))
+			log.FromContext(ctx).Info(fmt.Sprintf("group consolidation: %s computed", groupName), "candidates-to-disrupt", len(cmd.Candidates))
 		}()
 	}
 	wg.Wait()
@@ -259,23 +267,23 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 		return Command{}, false, err
 	}
 
-	if len(azCommands) == 0 {
-		log.FromContext(ctx).Info("sharded consolidation: found no candidates to disrupt")
+	if len(groupCommands) == 0 {
+		log.FromContext(ctx).Info("group consolidation: found no candidates to disrupt")
 		return Command{}, false, nil
 	}
 
 	var validatedCommands []Command
-	errs = make(chan error, len(azCommands))
-	for _, azCmd := range azCommands {
+	errs = make(chan error, len(groupCommands))
+	for _, groupCommand := range groupCommands {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Because NodePools are limited to a single AZ, we can calculate the disruption budget independently per AZ
+			// Because NodePools are limited to a single group, we can calculate the disruption budget independently per group
 			budgetCopy := make(map[string]int, len(disruptionBudgetMapping))
 			for k, v := range disruptionBudgetMapping {
 				budgetCopy[k] = v
 			}
-			budgeted, _, budgetErr := m.enforceBudgets(ctx, azCmd, budgetCopy)
+			budgeted, _, budgetErr := m.enforceBudgets(ctx, groupCommand, budgetCopy)
 			if budgetErr != nil {
 				errs <- budgetErr
 				return
@@ -286,7 +294,7 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 			validated, err := m.Validate(ctx, budgeted, consolidationTTL)
 			if err != nil {
 				if IsValidationError(err) {
-					log.FromContext(ctx).Info(fmt.Sprintf("sharded consolidation: %s failed validation: %s", azCmd.TargetZone, err))
+					log.FromContext(ctx).Info(fmt.Sprintf("group consolidation: %s failed validation: %s", groupCommand.Group, err))
 					return
 				}
 				errs <- err
@@ -308,23 +316,23 @@ func (m *MultiNodeConsolidation) shardedConsolidation(ctx context.Context, candi
 	}
 
 	if len(validatedCommands) == 0 {
-		log.FromContext(ctx).Info("sharded consolidation: all shards failed validation")
+		log.FromContext(ctx).Info("group consolidation: all groups failed validation")
 		return Command{}, true, nil
 	}
 
 	// Combine validated commands
 	combined := Command{Method: m}
-	validatedZones := make([]string, 0, len(validatedCommands))
+	validatedGroups := make([]string, 0, len(validatedCommands))
 	for _, cmd := range validatedCommands {
 		combined.Candidates = append(combined.Candidates, cmd.Candidates...)
 		combined.Replacements = append(combined.Replacements, cmd.Replacements...)
 		combined.Results.NewNodeClaims = append(combined.Results.NewNodeClaims, cmd.Results.NewNodeClaims...)
 		combined.Results.ExistingNodes = append(combined.Results.ExistingNodes, cmd.Results.ExistingNodes...)
-		validatedZones = append(validatedZones, cmd.TargetZone)
+		validatedGroups = append(validatedGroups, cmd.Group)
 	}
 
-	log.FromContext(ctx).Info(fmt.Sprintf("sharded consolidation: combined %d zones", len(validatedCommands)),
-		"zones", validatedZones,
+	log.FromContext(ctx).Info(fmt.Sprintf("group consolidation: combined %d groups", len(validatedCommands)),
+		"groups", validatedGroups,
 		"candidates-to-disrupt", len(combined.Candidates),
 		"replacements", len(combined.Replacements))
 

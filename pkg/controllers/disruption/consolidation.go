@@ -27,6 +27,7 @@ import (
 	"github.com/awslabs/operatorpkg/serrors"
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -133,17 +134,16 @@ func (c *consolidation) ShouldDisrupt(ctx context.Context, cn *Candidate) bool {
 	return cn.NodeClaim.StatusConditions().Get(v1.ConditionTypeConsolidatable).IsTrue()
 }
 
-// sortCandidates sorts/buckets nodes in three ways:
+// sortCandidates sorts/buckets nodes in two ways:
 // 1) Globally, bucket nodes into 2: nodes that have pods with >0 priority (important system pods like dns),
 // and nodes that don't
 // 2) Within each of those two buckets, sort pods by weighted utilization, where the weights are
 // derived from cluster-wide resource pressure
-// 3) Put all prioritized nodepool candidates in the front, maintaining the existing ordering
 func (c *consolidation) sortCandidates(ctx context.Context, candidates []*Candidate) []*Candidate {
 	sort.Slice(candidates, func(i int, j int) bool {
 		return candidateLess(candidates[i], candidates[j], c.weights.cpuWeight, c.weights.memWeight)
 	})
-	return prioritizePrefixes(ctx, candidates)
+	return candidates
 }
 
 func candidateLess(a, b *Candidate, cpuWeight, memWeight float64) bool {
@@ -179,15 +179,6 @@ func weightedUtilization(c *Candidate, cpuWeight, memWeight float64) float64 {
 	return cpuWeight*cpuUtil + memWeight*memUtil
 }
 
-func hasPrioritizedPrefix(prefixes []string, c *Candidate) bool {
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(c.NodePool.Name, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 func parsePrefixes(raw string) []string {
 	if raw == "" {
 		return nil
@@ -199,23 +190,11 @@ func parsePrefixes(raw string) []string {
 			result = append(result, s)
 		}
 	}
+	// Sort longest first so more specific prefixes match
+	sort.Slice(result, func(i, j int) bool {
+		return len(result[i]) > len(result[j])
+	})
 	return result
-}
-
-func prioritizePrefixes(ctx context.Context, candidates []*Candidate) []*Candidate {
-	prefixes := parsePrefixes(options.FromContext(ctx).PrioritizedNodePoolPrefixes)
-	if len(prefixes) == 0 {
-		return candidates
-	}
-	var front, back []*Candidate
-	for _, c := range candidates {
-		if hasPrioritizedPrefix(prefixes, c) {
-			front = append(front, c)
-		} else {
-			back = append(back, c)
-		}
-	}
-	return append(front, back...)
 }
 
 func candidateDetails(candidates []*Candidate) []map[string]interface{} {
@@ -240,12 +219,66 @@ func candidateDetails(candidates []*Candidate) []map[string]interface{} {
 	return details
 }
 
+type nodepoolGroup struct {
+	NodePools  sets.Set[string]
+	Candidates []*Candidate
+}
+
+// nodepoolGroupName returns the group name for a given node or nodepool,
+// e.g. gpu-us-east-1a -> gpu
+func nodepoolGroupName(nodePoolName string, prefixes []string) string {
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(nodePoolName, prefix) {
+			return prefix
+		}
+	}
+	return ""
+}
+
+// buildNodepoolGroups, given a list of candidates and all NodePools, will generate a map of group -> nodepoolGroup
+// Returns nil if no groups, which will mean look at everything
+func buildNodepoolGroups(ctx context.Context, candidates []*Candidate, allNodePoolNames []string) map[string]*nodepoolGroup {
+	prefixes := parsePrefixes(options.FromContext(ctx).ConsolidationNodePoolGroups)
+	if len(prefixes) == 0 {
+		return nil
+	}
+	groups := map[string]*nodepoolGroup{}
+	for _, prefix := range prefixes {
+		groups[prefix] = &nodepoolGroup{NodePools: sets.New[string]()}
+	}
+
+	for _, nodepoolName := range allNodePoolNames {
+		if groupName := nodepoolGroupName(nodepoolName, prefixes); groupName != "" {
+			groups[groupName].NodePools.Insert(nodepoolName)
+		}
+	}
+
+	for _, c := range candidates {
+		if groupName := nodepoolGroupName(c.NodePool.Name, prefixes); groupName != "" {
+			groups[groupName].Candidates = append(groups[groupName].Candidates, c)
+		}
+	}
+
+	// Remove groups with no candidates
+	for name, group := range groups {
+		if len(group.Candidates) == 0 {
+			delete(groups, name)
+		}
+	}
+
+	if len(groups) == 0 {
+		return nil
+	}
+
+	return groups
+}
+
 // computeConsolidation computes a consolidation action to take
 //
 // nolint:gocyclo
-func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *pscheduling.SchedulerContext, targetZone string, candidates ...*Candidate) (Command, error) {
+func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *pscheduling.SchedulerContext, nodepools sets.Set[string], groupName string, candidates ...*Candidate) (Command, error) {
 	// Run scheduling simulation to compute consolidation option
-	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, schedCtx, targetZone, candidates...)
+	results, err := SimulateScheduling(ctx, c.kubeClient, c.cluster, c.provisioner, schedCtx, nodepools, candidates...)
 	if err != nil {
 		// if a candidate node is now deleting, just retry
 		if errors.Is(err, errCandidateDeleting) {
@@ -253,6 +286,8 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 		}
 		return Command{}, err
 	}
+
+	filterGroupSimulationResults(&results, nodepools, candidates)
 
 	// if not all of the pods were scheduled, we can't do anything
 	if !results.AllNonPendingPodsScheduled() {
@@ -268,7 +303,8 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 		return Command{
 			Candidates: candidates,
 			Results:    results,
-			TargetZone: targetZone,
+			Group:      groupName,
+			Nodepools:  nodepools,
 		}, nil
 	}
 
@@ -300,7 +336,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 
 	if allExistingAreSpot &&
 		results.NewNodeClaims[0].Requirements.Get(v1.CapacityTypeLabelKey).Has(v1.CapacityTypeSpot) {
-		return c.computeSpotToSpotConsolidation(ctx, targetZone, candidates, results, candidatePrice)
+		return c.computeSpotToSpotConsolidation(ctx, nodepools, groupName, candidates, results, candidatePrice)
 	}
 
 	// filterByPrice returns the instanceTypes that are lower priced than the current candidate and any error that indicates the input couldn't be filtered.
@@ -336,7 +372,8 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 		Candidates:   candidates,
 		Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
 		Results:      results,
-		TargetZone:   targetZone,
+		Group:        groupName,
+		Nodepools:    nodepools,
 	}, nil
 }
 
@@ -345,7 +382,7 @@ func (c *consolidation) computeConsolidation(ctx context.Context, schedCtx *psch
 //  2. For single-node consolidation:
 //     a. There are at least 15 cheapest instance type replacement options to consolidate.
 //     b. The current candidate is NOT part of the first 15 cheapest instance types inorder to avoid repeated consolidation.
-func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, targetZone string, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
+func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, nodepools sets.Set[string], groupName string, candidates []*Candidate, results pscheduling.Results, candidatePrice float64) (Command, error) {
 
 	// Spot consolidation is turned off.
 	if !options.FromContext(ctx).FeatureGates.SpotToSpotConsolidation {
@@ -383,7 +420,8 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, targ
 			Candidates:   candidates,
 			Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
 			Results:      results,
-			TargetZone:   targetZone,
+			Group:        groupName,
+			Nodepools:    nodepools,
 		}, nil
 	}
 
@@ -419,7 +457,8 @@ func (c *consolidation) computeSpotToSpotConsolidation(ctx context.Context, targ
 		Candidates:   candidates,
 		Replacements: replacementsFromNodeClaims(results.NewNodeClaims...),
 		Results:      results,
-		TargetZone:   targetZone,
+		Group:        groupName,
+		Nodepools:    nodepools,
 	}, nil
 }
 
