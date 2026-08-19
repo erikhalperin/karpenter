@@ -24,6 +24,7 @@ import (
 
 	"github.com/samber/lo"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,6 +47,31 @@ import (
 )
 
 var errCandidateDeleting = fmt.Errorf("candidate is deleting")
+
+// filterGroupSimulationResults removes nodes that belong to other nodepool groups from the simulation results.
+// Simulations include the placement of pending pods from all nodepool groups. We exclude any newly created nodes
+// from the results if those nodes don't have pods that were evicted from the disrupted nodes.
+func filterGroupSimulationResults(results *scheduling.Results, nodepools sets.Set[string], candidates []*Candidate) {
+	if len(nodepools) == 0 {
+		return
+	}
+	displacedPodUIDs := sets.New[types.UID]()
+	for _, c := range candidates {
+		for _, p := range c.reschedulablePods {
+			displacedPodUIDs.Insert(p.UID)
+		}
+	}
+	results.NewNodeClaims = lo.Filter(results.NewNodeClaims, func(nc *scheduling.NodeClaim, _ int) bool {
+		return lo.SomeBy(nc.Pods, func(p *corev1.Pod) bool {
+			return displacedPodUIDs.Has(p.UID)
+		})
+	})
+	for _, node := range results.ExistingNodes {
+		node.Pods = lo.Filter(node.Pods, func(p *corev1.Pod, _ int) bool {
+			return displacedPodUIDs.Has(p.UID)
+		})
+	}
+}
 
 //nolint:gocyclo
 func SimulateScheduling(ctx context.Context, kubeClient client.Client, cluster *state.Cluster, provisioner *provisioning.Provisioner,
